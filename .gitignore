@@ -1,0 +1,10 @@
+/target
+result
+result-*
+.direnv/
+.env
+.env.*
+*.log
+*.swp
+*~
+.DS_Store

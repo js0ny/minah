@@ -1,0 +1,1199 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::process::{Child, ChildStdin, ChildStdout};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::contract::{
+    CommandDescriptor, ContentBlock, HarnessEvent, InteractionAnswer, InteractionId,
+    InteractionKind, InteractionOption, InteractionRequest, InteractionResponse, ItemDelta, ItemId,
+    ItemKind, ItemStatus, MessageRole, ModelInfo, NoticeLevel, SessionConfig, SessionConfigPatch,
+    SessionId, SessionState, TurnId, TurnInput, TurnMode, Usage,
+};
+use crate::error::HarnessError;
+use crate::provider::HarnessSession;
+use crate::providers::pi::history::{parse_pi_usage, stop_reason_to_turn_status};
+
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub struct PiRpcTranslator {
+    pub active_turn_id: Option<TurnId>,
+    pub pending_turn_id: Option<TurnId>,
+    active_text_item: Option<ItemId>,
+    active_reasoning_item: Option<ItemId>,
+    open_tools: HashSet<String>,
+    last_usage: Option<Usage>,
+    last_stop_reason: Option<String>,
+    config: SessionConfig,
+}
+
+impl PiRpcTranslator {
+    pub fn new(initial_config: SessionConfig) -> Self {
+        Self {
+            active_turn_id: None,
+            pending_turn_id: None,
+            active_text_item: None,
+            active_reasoning_item: None,
+            open_tools: HashSet::new(),
+            last_usage: None,
+            last_stop_reason: None,
+            config: initial_config,
+        }
+    }
+
+    pub fn set_pending_turn_id(&mut self, turn_id: TurnId) {
+        self.pending_turn_id = Some(turn_id);
+    }
+
+    pub fn update_config_snapshot(&mut self, config: SessionConfig) {
+        self.config = config;
+    }
+
+    pub fn current_config(&self) -> SessionConfig {
+        self.config.clone()
+    }
+
+    pub fn translate_frame(&mut self, frame: &Value) -> Vec<HarnessEvent> {
+        let mut out = Vec::new();
+        let Some(frame_type) = frame.get("type").and_then(Value::as_str) else {
+            return out;
+        };
+
+        match frame_type {
+            "agent_start" => {
+                out.push(HarnessEvent::SessionStateChanged {
+                    state: SessionState::Running,
+                });
+            }
+            "agent_end" => {
+                if let Some(tid) = self.active_turn_id.take() {
+                    self.flush_open_items(&tid, &mut out);
+                    out.push(HarnessEvent::TurnFinished {
+                        turn_id: tid,
+                        status: stop_reason_to_turn_status(self.last_stop_reason.as_deref()),
+                        usage: self.last_usage.take(),
+                    });
+                    self.last_stop_reason = None;
+                }
+                out.push(HarnessEvent::SessionStateChanged {
+                    state: SessionState::Idle,
+                });
+            }
+            "turn_start" => {
+                let tid = self
+                    .pending_turn_id
+                    .take()
+                    .unwrap_or_else(|| TurnId::new(Uuid::new_v4().to_string()));
+                self.active_turn_id = Some(tid.clone());
+                out.push(HarnessEvent::TurnStarted { turn_id: tid });
+            }
+            "turn_end" => {
+                if let Some(msg) = frame.get("message") {
+                    if let Some(usage) = msg.get("usage").and_then(parse_pi_usage) {
+                        self.last_usage = Some(usage);
+                    }
+                    if let Some(reason) = msg.get("stopReason").and_then(Value::as_str) {
+                        self.last_stop_reason = Some(reason.to_owned());
+                    }
+                }
+                if let Some(tid) = self.active_turn_id.take() {
+                    self.flush_open_items(&tid, &mut out);
+                    out.push(HarnessEvent::TurnFinished {
+                        turn_id: tid,
+                        status: stop_reason_to_turn_status(self.last_stop_reason.as_deref()),
+                        usage: self.last_usage.take(),
+                    });
+                    self.last_stop_reason = None;
+                }
+            }
+            "message_start" => {
+                let tid = self.ensure_turn(&mut out);
+                if let Some(msg) = frame.get("message")
+                    && msg.get("role").and_then(Value::as_str) == Some("user")
+                {
+                    let item_id = ItemId::new(Uuid::new_v4().to_string());
+                    out.push(HarnessEvent::ItemStarted {
+                        turn_id: tid.clone(),
+                        item_id: item_id.clone(),
+                        parent_item_id: None,
+                        kind: ItemKind::Message {
+                            role: MessageRole::User,
+                        },
+                    });
+                    let text = extract_text_from_message(msg);
+                    if !text.is_empty() {
+                        out.push(HarnessEvent::ItemDelta {
+                            turn_id: tid.clone(),
+                            item_id: item_id.clone(),
+                            delta: ItemDelta::Text { text },
+                        });
+                    }
+                    out.push(HarnessEvent::ItemFinished {
+                        turn_id: tid,
+                        item_id,
+                        status: ItemStatus::Completed,
+                        output: None,
+                    });
+                }
+            }
+            "message_update" => {
+                if let Some(evt) = frame.get("assistantMessageEvent") {
+                    self.translate_assistant_message_event(evt, &mut out);
+                }
+            }
+            "message_end" => {
+                if let Some(msg) = frame.get("message") {
+                    if let Some(usage) = msg.get("usage").and_then(parse_pi_usage) {
+                        self.last_usage = Some(usage);
+                    }
+                    if let Some(reason) = msg.get("stopReason").and_then(Value::as_str) {
+                        self.last_stop_reason = Some(reason.to_owned());
+                    }
+                }
+                if let Some(tid) = self.active_turn_id.clone() {
+                    self.finish_active_text(&tid, &mut out);
+                    self.finish_active_reasoning(&tid, &mut out);
+                }
+            }
+            "tool_execution_start" => {
+                let tid = self.ensure_turn(&mut out);
+                let call_id = frame
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                if self.open_tools.insert(call_id.clone()) {
+                    let name = frame
+                        .get("toolName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let arguments = frame.get("args").cloned().unwrap_or(Value::Null);
+                    out.push(HarnessEvent::ItemStarted {
+                        turn_id: tid,
+                        item_id: ItemId::new(call_id),
+                        parent_item_id: None,
+                        kind: ItemKind::ToolCall {
+                            name,
+                            arguments,
+                            title: None,
+                        },
+                    });
+                }
+            }
+            "tool_execution_update" => {
+                let tid = self.ensure_turn(&mut out);
+                let call_id = frame
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let partial = frame.get("partialResult").cloned().unwrap_or(Value::Null);
+                out.push(HarnessEvent::ItemDelta {
+                    turn_id: tid,
+                    item_id: ItemId::new(call_id),
+                    delta: ItemDelta::ToolOutput {
+                        output: partial,
+                        is_error: false,
+                    },
+                });
+            }
+            "tool_execution_end" => {
+                let tid = self.ensure_turn(&mut out);
+                let call_id = frame
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let is_error = frame
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let result = frame.get("result").cloned().unwrap_or(Value::Null);
+                if !self.open_tools.remove(&call_id) {
+                    let name = frame
+                        .get("toolName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    out.push(HarnessEvent::ItemStarted {
+                        turn_id: tid.clone(),
+                        item_id: ItemId::new(call_id.clone()),
+                        parent_item_id: None,
+                        kind: ItemKind::ToolCall {
+                            name,
+                            arguments: Value::Null,
+                            title: None,
+                        },
+                    });
+                }
+                out.push(HarnessEvent::ItemDelta {
+                    turn_id: tid.clone(),
+                    item_id: ItemId::new(call_id.clone()),
+                    delta: ItemDelta::ToolOutput {
+                        output: result.clone(),
+                        is_error,
+                    },
+                });
+                out.push(HarnessEvent::ItemFinished {
+                    turn_id: tid,
+                    item_id: ItemId::new(call_id),
+                    status: if is_error {
+                        ItemStatus::Failed
+                    } else {
+                        ItemStatus::Completed
+                    },
+                    output: Some(result),
+                });
+            }
+            "thinking_level_changed" => {
+                if let Some(level) = frame.get("level").and_then(Value::as_str) {
+                    self.config.thinking_level = Some(level.to_owned());
+                    out.push(HarnessEvent::ConfigUpdated(self.config.clone()));
+                }
+            }
+            "extension_ui_request" => {
+                self.translate_extension_ui_request(frame, &mut out);
+            }
+            "extension_error" => {
+                let msg = frame
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pi extension error")
+                    .to_owned();
+                out.push(HarnessEvent::Notice {
+                    level: NoticeLevel::Error,
+                    message: msg,
+                });
+            }
+            "auto_compaction_start"
+            | "auto_compaction_end"
+            | "auto_retry_start"
+            | "auto_retry_end"
+            | "queue_update" => {
+                out.push(HarnessEvent::Extension {
+                    namespace: format!("pi.{frame_type}"),
+                    payload: frame.clone(),
+                });
+            }
+            _ => {}
+        }
+
+        out
+    }
+
+    fn translate_assistant_message_event(&mut self, evt: &Value, out: &mut Vec<HarnessEvent>) {
+        let Some(kind) = evt.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        let tid = self.ensure_turn(out);
+
+        match kind {
+            "text_start" => {
+                self.finish_active_text(&tid, out);
+                let item_id = ItemId::new(Uuid::new_v4().to_string());
+                self.active_text_item = Some(item_id.clone());
+                out.push(HarnessEvent::ItemStarted {
+                    turn_id: tid,
+                    item_id,
+                    parent_item_id: None,
+                    kind: ItemKind::Message {
+                        role: MessageRole::Assistant,
+                    },
+                });
+            }
+            "text_delta" => {
+                let delta = evt
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let item_id = match &self.active_text_item {
+                    Some(id) => id.clone(),
+                    None => {
+                        let id = ItemId::new(Uuid::new_v4().to_string());
+                        self.active_text_item = Some(id.clone());
+                        out.push(HarnessEvent::ItemStarted {
+                            turn_id: tid.clone(),
+                            item_id: id.clone(),
+                            parent_item_id: None,
+                            kind: ItemKind::Message {
+                                role: MessageRole::Assistant,
+                            },
+                        });
+                        id
+                    }
+                };
+                if !delta.is_empty() {
+                    out.push(HarnessEvent::ItemDelta {
+                        turn_id: tid,
+                        item_id,
+                        delta: ItemDelta::Text { text: delta },
+                    });
+                }
+            }
+            "text_end" => {
+                self.finish_active_text(&tid, out);
+            }
+            "thinking_start" => {
+                self.finish_active_reasoning(&tid, out);
+                let item_id = ItemId::new(Uuid::new_v4().to_string());
+                self.active_reasoning_item = Some(item_id.clone());
+                out.push(HarnessEvent::ItemStarted {
+                    turn_id: tid,
+                    item_id,
+                    parent_item_id: None,
+                    kind: ItemKind::Reasoning,
+                });
+            }
+            "thinking_delta" => {
+                let delta = evt
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let item_id = match &self.active_reasoning_item {
+                    Some(id) => id.clone(),
+                    None => {
+                        let id = ItemId::new(Uuid::new_v4().to_string());
+                        self.active_reasoning_item = Some(id.clone());
+                        out.push(HarnessEvent::ItemStarted {
+                            turn_id: tid.clone(),
+                            item_id: id.clone(),
+                            parent_item_id: None,
+                            kind: ItemKind::Reasoning,
+                        });
+                        id
+                    }
+                };
+                if !delta.is_empty() {
+                    out.push(HarnessEvent::ItemDelta {
+                        turn_id: tid,
+                        item_id,
+                        delta: ItemDelta::Reasoning { text: delta },
+                    });
+                }
+            }
+            "thinking_end" => {
+                self.finish_active_reasoning(&tid, out);
+            }
+            "error" => {
+                if let Some(reason) = evt.get("reason").and_then(Value::as_str) {
+                    self.last_stop_reason = Some(reason.to_owned());
+                }
+                let message = evt
+                    .get("error")
+                    .and_then(|e| e.get("errorMessage").or(Some(e)))
+                    .and_then(Value::as_str)
+                    .unwrap_or("assistant stream error")
+                    .to_owned();
+                out.push(HarnessEvent::Notice {
+                    level: NoticeLevel::Error,
+                    message,
+                });
+            }
+            "done" => {
+                if let Some(reason) = evt.get("reason").and_then(Value::as_str) {
+                    self.last_stop_reason = Some(reason.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn translate_extension_ui_request(&self, frame: &Value, out: &mut Vec<HarnessEvent>) {
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame
+            .get("id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
+        match method {
+            "notify" => {
+                let message = frame
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let level = match frame.get("notifyType").and_then(Value::as_str) {
+                    Some("error") => NoticeLevel::Error,
+                    Some("warning") => NoticeLevel::Warning,
+                    _ => NoticeLevel::Info,
+                };
+                out.push(HarnessEvent::Notice { level, message });
+            }
+            "setStatus" | "setWidget" | "setTitle" | "set_editor_text" => {
+                out.push(HarnessEvent::Extension {
+                    namespace: "pi.extension_ui".into(),
+                    payload: frame.clone(),
+                });
+            }
+            "select" => {
+                let id = InteractionId::new(id.unwrap_or_else(|| Uuid::new_v4().to_string()));
+                let title = frame
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Select an option")
+                    .to_owned();
+                let options = frame
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|opt| InteractionOption {
+                                id: opt.to_owned(),
+                                label: opt.to_owned(),
+                                kind: None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(HarnessEvent::InteractionRequested(InteractionRequest {
+                    id,
+                    turn_id: self.active_turn_id.clone(),
+                    item_id: None,
+                    kind: InteractionKind::Select { title, options },
+                }));
+            }
+            "confirm" => {
+                let id = InteractionId::new(id.unwrap_or_else(|| Uuid::new_v4().to_string()));
+                let title = frame
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Confirm")
+                    .to_owned();
+                let message = frame
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                out.push(HarnessEvent::InteractionRequested(InteractionRequest {
+                    id,
+                    turn_id: self.active_turn_id.clone(),
+                    item_id: None,
+                    kind: InteractionKind::Confirm { title, message },
+                }));
+            }
+            "input" => {
+                let id = InteractionId::new(id.unwrap_or_else(|| Uuid::new_v4().to_string()));
+                let title = frame
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Input")
+                    .to_owned();
+                let placeholder = frame
+                    .get("placeholder")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                out.push(HarnessEvent::InteractionRequested(InteractionRequest {
+                    id,
+                    turn_id: self.active_turn_id.clone(),
+                    item_id: None,
+                    kind: InteractionKind::TextInput {
+                        title,
+                        placeholder,
+                        prefill: None,
+                        multiline: false,
+                    },
+                }));
+            }
+            "editor" => {
+                let id = InteractionId::new(id.unwrap_or_else(|| Uuid::new_v4().to_string()));
+                let title = frame
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Editor")
+                    .to_owned();
+                let prefill = frame
+                    .get("prefill")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                out.push(HarnessEvent::InteractionRequested(InteractionRequest {
+                    id,
+                    turn_id: self.active_turn_id.clone(),
+                    item_id: None,
+                    kind: InteractionKind::TextInput {
+                        title,
+                        placeholder: None,
+                        prefill,
+                        multiline: true,
+                    },
+                }));
+            }
+            _ => {
+                if let Some(id) = id {
+                    out.push(HarnessEvent::InteractionRequested(InteractionRequest {
+                        id: InteractionId::new(id),
+                        turn_id: self.active_turn_id.clone(),
+                        item_id: None,
+                        kind: InteractionKind::Custom {
+                            method: method.to_owned(),
+                            payload: frame.clone(),
+                        },
+                    }));
+                } else {
+                    out.push(HarnessEvent::Extension {
+                        namespace: "pi.extension_ui".into(),
+                        payload: frame.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn ensure_turn(&mut self, out: &mut Vec<HarnessEvent>) -> TurnId {
+        if let Some(tid) = &self.active_turn_id {
+            return tid.clone();
+        }
+        let tid = self
+            .pending_turn_id
+            .take()
+            .unwrap_or_else(|| TurnId::new(Uuid::new_v4().to_string()));
+        self.active_turn_id = Some(tid.clone());
+        out.push(HarnessEvent::TurnStarted {
+            turn_id: tid.clone(),
+        });
+        tid
+    }
+
+    fn finish_active_text(&mut self, turn_id: &TurnId, out: &mut Vec<HarnessEvent>) {
+        if let Some(item_id) = self.active_text_item.take() {
+            out.push(HarnessEvent::ItemFinished {
+                turn_id: turn_id.clone(),
+                item_id,
+                status: ItemStatus::Completed,
+                output: None,
+            });
+        }
+    }
+
+    fn finish_active_reasoning(&mut self, turn_id: &TurnId, out: &mut Vec<HarnessEvent>) {
+        if let Some(item_id) = self.active_reasoning_item.take() {
+            out.push(HarnessEvent::ItemFinished {
+                turn_id: turn_id.clone(),
+                item_id,
+                status: ItemStatus::Completed,
+                output: None,
+            });
+        }
+    }
+
+    fn flush_open_items(&mut self, turn_id: &TurnId, out: &mut Vec<HarnessEvent>) {
+        self.finish_active_text(turn_id, out);
+        self.finish_active_reasoning(turn_id, out);
+        let mut remaining: Vec<String> = self.open_tools.drain().collect();
+        remaining.sort();
+        for call_id in remaining {
+            out.push(HarnessEvent::ItemFinished {
+                turn_id: turn_id.clone(),
+                item_id: ItemId::new(call_id),
+                status: ItemStatus::Completed,
+                output: None,
+            });
+        }
+    }
+}
+
+pub fn build_pi_turn_command(req_id: &str, input: &TurnInput) -> Result<Value, HarnessError> {
+    let mut text_parts = Vec::new();
+    let mut images = Vec::new();
+
+    for block in &input.blocks {
+        match block {
+            ContentBlock::Text { text } => text_parts.push(text.clone()),
+            ContentBlock::Blob {
+                mime_type,
+                data_base64,
+            } => {
+                if mime_type.starts_with("image/") {
+                    images.push(json!({
+                        "type": "image",
+                        "data": data_base64,
+                        "mimeType": mime_type,
+                    }));
+                } else {
+                    return Err(HarnessError::Unsupported(format!(
+                        "pi does not support non-image blob mime type: {mime_type}"
+                    )));
+                }
+            }
+            ContentBlock::Resource {
+                uri,
+                label,
+                inline_text,
+                ..
+            } => {
+                if let Some(inline) = inline_text {
+                    let heading = label.as_deref().unwrap_or(uri.as_str());
+                    text_parts.push(format!("[Resource: {heading} ({uri})]\n{inline}"));
+                } else {
+                    let heading = label.as_deref().unwrap_or(uri.as_str());
+                    text_parts.push(format!("[Resource: {heading} ({uri})]"));
+                }
+            }
+        }
+    }
+
+    let message = text_parts.join("\n\n");
+    let mut payload = match input.mode {
+        TurnMode::Normal => json!({
+            "id": req_id,
+            "type": "prompt",
+            "message": message,
+        }),
+        TurnMode::Steer => json!({
+            "id": req_id,
+            "type": "steer",
+            "message": message,
+        }),
+        TurnMode::FollowUp => json!({
+            "id": req_id,
+            "type": "follow_up",
+            "message": message,
+        }),
+    };
+
+    if !images.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("images".into(), Value::Array(images));
+    }
+
+    Ok(payload)
+}
+
+pub fn build_pi_extension_ui_response(resp: &InteractionResponse) -> Value {
+    match &resp.answer {
+        InteractionAnswer::Selected { option_id } => json!({
+            "type": "extension_ui_response",
+            "id": resp.id.as_str(),
+            "value": option_id,
+        }),
+        InteractionAnswer::Confirmed { confirmed } => json!({
+            "type": "extension_ui_response",
+            "id": resp.id.as_str(),
+            "confirmed": confirmed,
+        }),
+        InteractionAnswer::Text { value } => json!({
+            "type": "extension_ui_response",
+            "id": resp.id.as_str(),
+            "value": value,
+        }),
+        InteractionAnswer::Cancelled => json!({
+            "type": "extension_ui_response",
+            "id": resp.id.as_str(),
+            "cancelled": true,
+        }),
+        InteractionAnswer::Custom { payload } => {
+            let mut obj = payload.as_object().cloned().unwrap_or_default();
+            obj.insert("type".into(), json!("extension_ui_response"));
+            obj.insert("id".into(), json!(resp.id.as_str()));
+            Value::Object(obj)
+        }
+    }
+}
+
+pub fn parse_pi_state_config(
+    state_data: &Value,
+    available_models: Vec<ModelInfo>,
+) -> (SessionId, SessionConfig) {
+    let session_id = state_data
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(SessionId::new)
+        .unwrap_or_else(|| SessionId::new(Uuid::new_v4().to_string()));
+
+    let model = state_data.get("model").and_then(|m| {
+        let id = m.get("id").and_then(Value::as_str)?;
+        match m.get("provider").and_then(Value::as_str) {
+            Some(provider) if !provider.is_empty() => Some(format!("{provider}/{id}")),
+            _ => Some(id.to_owned()),
+        }
+    });
+
+    let thinking_level = state_data
+        .get("thinkingLevel")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let config = SessionConfig {
+        model,
+        mode: None,
+        thinking_level,
+        available_models,
+        available_modes: Vec::new(),
+        extra: Default::default(),
+    };
+
+    (session_id, config)
+}
+
+pub fn parse_pi_commands(data: &Value) -> Vec<CommandDescriptor> {
+    data.get("commands")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let name = item.get("name").and_then(Value::as_str)?.to_owned();
+                    Some(CommandDescriptor {
+                        name,
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        source: item
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn parse_pi_models(data: &Value) -> Vec<ModelInfo> {
+    data.get("models")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("id").and_then(Value::as_str)?.to_owned();
+                    Some(ModelInfo {
+                        id,
+                        provider: item
+                            .get("provider")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        name: item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_text_from_message(msg: &Value) -> String {
+    match msg.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| {
+                if b.get("type").and_then(Value::as_str) == Some("text") {
+                    b.get("text").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+pub struct PiSession {
+    session_id: SessionId,
+    stdin: Mutex<Option<BufWriter<ChildStdin>>>,
+    child: Mutex<Option<Child>>,
+    pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<Value>>>>,
+    translator: Arc<Mutex<PiRpcTranslator>>,
+    events_tx: mpsc::Sender<HarnessEvent>,
+    req_seq: AtomicU64,
+    closed: AtomicBool,
+    reader_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PiSession {
+    pub fn spawn(
+        mut child: Child,
+        events_tx: mpsc::Sender<HarnessEvent>,
+    ) -> Result<Self, HarnessError> {
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("pi child stdin unavailable".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("pi child stdout unavailable".into()))?;
+
+        let pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let translator = Arc::new(Mutex::new(PiRpcTranslator::new(SessionConfig::default())));
+
+        let reader_handle = spawn_reader(
+            stdout,
+            Arc::clone(&pending),
+            Arc::clone(&translator),
+            events_tx.clone(),
+        );
+
+        let mut session = Self {
+            session_id: SessionId::new("pending"),
+            stdin: Mutex::new(Some(BufWriter::new(stdin))),
+            child: Mutex::new(Some(child)),
+            pending,
+            translator,
+            events_tx,
+            req_seq: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            reader_handle: Mutex::new(Some(reader_handle)),
+        };
+
+        let state_resp = session.call_rpc("get_state", json!({}))?;
+        let commands = session
+            .call_rpc("get_commands", json!({}))
+            .map(|v| parse_pi_commands(&v))
+            .unwrap_or_default();
+        let models = session
+            .call_rpc("get_available_models", json!({}))
+            .map(|v| parse_pi_models(&v))
+            .unwrap_or_default();
+
+        let (session_id, config) = parse_pi_state_config(&state_resp, models);
+        session.session_id = session_id.clone();
+        if let Ok(mut tr) = session.translator.lock() {
+            tr.update_config_snapshot(config.clone());
+        }
+
+        let _ = session.events_tx.send(HarnessEvent::SessionReady {
+            session_id,
+            config,
+            commands,
+        });
+        let _ = session.events_tx.send(HarnessEvent::SessionStateChanged {
+            state: SessionState::Idle,
+        });
+
+        Ok(session)
+    }
+
+    fn next_req_id(&self) -> String {
+        let n = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        format!("minah-pi-{n}")
+    }
+
+    fn write_frame(&self, frame: &Value) -> Result<(), HarnessError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(HarnessError::Closed);
+        }
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| HarnessError::Protocol("stdin mutex poisoned".into()))?;
+        let Some(writer) = guard.as_mut() else {
+            return Err(HarnessError::Closed);
+        };
+        let line = serde_json::to_string(frame)?;
+        debug!(target: "minah.pi.rpc", "-> {line}");
+        writer.write_all(line.as_bytes())?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn call_rpc(&self, command_type: &str, mut body: Value) -> Result<Value, HarnessError> {
+        let req_id = self.next_req_id();
+        let Some(obj) = body.as_object_mut() else {
+            return Err(HarnessError::InvalidArgument(
+                "pi rpc body must be a JSON object".into(),
+            ));
+        };
+        obj.insert("id".into(), Value::String(req_id.clone()));
+        obj.insert("type".into(), Value::String(command_type.to_owned()));
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| HarnessError::Protocol("pending map poisoned".into()))?;
+            map.insert(req_id.clone(), tx);
+        }
+
+        if let Err(err) = self.write_frame(&body) {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&req_id);
+            }
+            return Err(err);
+        }
+
+        let resp = match rx.recv_timeout(DEFAULT_RPC_TIMEOUT) {
+            Ok(v) => v,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&req_id);
+                }
+                return Err(HarnessError::Timeout(format!("pi rpc {command_type}")));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(HarnessError::Closed),
+        };
+
+        let success = resp
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !success {
+            let msg = resp
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("pi rpc command failed");
+            return Err(HarnessError::Protocol(format!("{command_type}: {msg}")));
+        }
+
+        Ok(resp.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    fn resolve_model_provider(&self, model_spec: &str) -> (Option<String>, String) {
+        if let Some((provider, model_id)) = model_spec.split_once('/') {
+            return (Some(provider.to_owned()), model_id.to_owned());
+        }
+        if let Ok(tr) = self.translator.lock() {
+            let cfg = tr.current_config();
+            if let Some(found) = cfg.available_models.iter().find(|m| m.id == model_spec) {
+                return (found.provider.clone(), found.id.clone());
+            }
+            if let Some(cur) = cfg.model.as_deref()
+                && let Some((provider, _)) = cur.split_once('/')
+            {
+                return (Some(provider.to_owned()), model_spec.to_owned());
+            }
+        }
+        (None, model_spec.to_owned())
+    }
+}
+
+impl HarnessSession for PiSession {
+    fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    fn send_turn(&self, input: TurnInput) -> Result<TurnId, HarnessError> {
+        let turn_id = TurnId::new(Uuid::new_v4().to_string());
+        if input.mode == TurnMode::Normal
+            && let Ok(mut tr) = self.translator.lock()
+        {
+            tr.set_pending_turn_id(turn_id.clone());
+        }
+
+        let req_id = self.next_req_id();
+        let frame = build_pi_turn_command(&req_id, &input)?;
+        let cmd_name = frame
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("prompt")
+            .to_owned();
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| HarnessError::Protocol("pending map poisoned".into()))?;
+            map.insert(req_id.clone(), tx);
+        }
+
+        if let Err(err) = self.write_frame(&frame) {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&req_id);
+            }
+            return Err(err);
+        }
+
+        let resp = match rx.recv_timeout(DEFAULT_RPC_TIMEOUT) {
+            Ok(v) => v,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&req_id);
+                }
+                return Err(HarnessError::Timeout(format!("pi rpc {cmd_name}")));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(HarnessError::Closed),
+        };
+
+        if !resp
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let msg = resp
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("pi turn command rejected");
+            return Err(HarnessError::Protocol(format!("{cmd_name}: {msg}")));
+        }
+
+        Ok(turn_id)
+    }
+
+    fn interrupt(&self) -> Result<(), HarnessError> {
+        let _ = self.call_rpc("abort", json!({}))?;
+        Ok(())
+    }
+
+    fn respond_interaction(&self, resp: InteractionResponse) -> Result<(), HarnessError> {
+        let frame = build_pi_extension_ui_response(&resp);
+        self.write_frame(&frame)?;
+        let _ = self
+            .events_tx
+            .send(HarnessEvent::InteractionResolved { id: resp.id });
+        Ok(())
+    }
+
+    fn update_config(&self, patch: SessionConfigPatch) -> Result<(), HarnessError> {
+        let mut updated = false;
+        if let Some(model_spec) = patch.model {
+            let (provider, model_id) = self.resolve_model_provider(&model_spec);
+            let mut body = json!({ "modelId": model_id });
+            if let Some(p) = provider
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert("provider".into(), Value::String(p));
+            }
+            let data = self.call_rpc("set_model", body)?;
+            if let Ok(mut tr) = self.translator.lock() {
+                let mut cfg = tr.current_config();
+                if let Some(id) = data.get("id").and_then(Value::as_str) {
+                    cfg.model = match data.get("provider").and_then(Value::as_str) {
+                        Some(p) if !p.is_empty() => Some(format!("{p}/{id}")),
+                        _ => Some(id.to_owned()),
+                    };
+                } else {
+                    cfg.model = Some(model_spec);
+                }
+                tr.update_config_snapshot(cfg.clone());
+                let _ = self.events_tx.send(HarnessEvent::ConfigUpdated(cfg));
+            }
+            updated = true;
+        }
+
+        if let Some(level) = patch.thinking_level {
+            let _ = self.call_rpc("set_thinking_level", json!({ "level": level }))?;
+            if let Ok(mut tr) = self.translator.lock() {
+                let mut cfg = tr.current_config();
+                if cfg.thinking_level.as_deref() != Some(level.as_str()) {
+                    cfg.thinking_level = Some(level);
+                    tr.update_config_snapshot(cfg.clone());
+                    let _ = self.events_tx.send(HarnessEvent::ConfigUpdated(cfg));
+                }
+            }
+            updated = true;
+        }
+
+        if patch.mode.is_some() && !updated {
+            return Err(HarnessError::Unsupported(
+                "pi does not support session modes".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn send_extension(&self, namespace: &str, payload: Value) -> Result<Value, HarnessError> {
+        if namespace == "pi.rpc" {
+            let cmd_type = payload
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    HarnessError::InvalidArgument("pi.rpc payload requires a string 'type'".into())
+                })?
+                .to_owned();
+            return self.call_rpc(&cmd_type, payload);
+        }
+        Err(HarnessError::Unsupported(format!(
+            "unsupported pi extension namespace: {namespace}"
+        )))
+    }
+
+    fn close(&self) -> Result<(), HarnessError> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if let Ok(mut stdin_guard) = self.stdin.lock() {
+            let _ = stdin_guard.take();
+        }
+        if let Ok(mut child_guard) = self.child.lock()
+            && let Some(mut child) = child_guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Ok(mut handle_guard) = self.reader_handle.lock()
+            && let Some(handle) = handle_guard.take()
+        {
+            let _ = handle.join();
+        }
+        let _ = self.events_tx.send(HarnessEvent::SessionStateChanged {
+            state: SessionState::Closed,
+        });
+        Ok(())
+    }
+}
+
+impl Drop for PiSession {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+fn spawn_reader(
+    stdout: ChildStdout,
+    pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<Value>>>>,
+    translator: Arc<Mutex<PiRpcTranslator>>,
+    events_tx: mpsc::Sender<HarnessEvent>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            debug!(target: "minah.pi.rpc", "<- {trimmed}");
+            let frame: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(err) => {
+                    warn!(target: "minah.pi.rpc", "ignoring non-json stdout line: {err}");
+                    continue;
+                }
+            };
+
+            if frame.get("type").and_then(Value::as_str) == Some("response") {
+                if let Some(id) = frame.get("id").and_then(Value::as_str)
+                    && let Ok(mut map) = pending.lock()
+                    && let Some(tx) = map.remove(id)
+                {
+                    let _ = tx.send(frame);
+                }
+                continue;
+            }
+
+            let translated = if let Ok(mut tr) = translator.lock() {
+                tr.translate_frame(&frame)
+            } else {
+                Vec::new()
+            };
+            for evt in translated {
+                if events_tx.send(evt).is_err() {
+                    return;
+                }
+            }
+        }
+
+        if let Ok(mut map) = pending.lock() {
+            map.clear();
+        }
+    })
+}

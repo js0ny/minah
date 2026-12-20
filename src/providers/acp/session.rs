@@ -1,0 +1,633 @@
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::process::{Child, ChildStdin, ChildStdout};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::contract::{
+    HarnessEvent, InteractionId, InteractionOption, InteractionResponse, NoticeLevel,
+    SessionConfigPatch, SessionId, SessionSpec, SessionState, TurnId, TurnInput, TurnMode,
+};
+use crate::error::HarnessError;
+use crate::provider::HarnessSession;
+use crate::providers::acp::protocol::{
+    AcpTranslator, build_acp_mcp_servers, build_acp_permission_response, build_acp_prompt_blocks,
+    parse_acp_session_response,
+};
+
+const DEFAULT_ACP_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct PendingPermission {
+    jsonrpc_id: Value,
+    options: Vec<InteractionOption>,
+}
+
+struct InFlightPrompt {
+    jsonrpc_id: u64,
+    turn_id: TurnId,
+}
+
+pub struct AcpSession {
+    stdin: Arc<Mutex<Option<BufWriter<ChildStdin>>>>,
+    session_id: SessionId,
+    child: Mutex<Option<Child>>,
+    pending_rpc: Arc<Mutex<HashMap<u64, mpsc::SyncSender<Value>>>>,
+    pending_permissions: Arc<Mutex<HashMap<InteractionId, PendingPermission>>>,
+    in_flight_prompt: Arc<Mutex<Option<InFlightPrompt>>>,
+    translator: Arc<Mutex<AcpTranslator>>,
+    events_tx: mpsc::Sender<HarnessEvent>,
+    req_seq: AtomicU64,
+    closed: AtomicBool,
+    reader_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AcpSession {
+    pub fn spawn(
+        mut child: Child,
+        spec: &SessionSpec,
+        events_tx: mpsc::Sender<HarnessEvent>,
+    ) -> Result<Self, HarnessError> {
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("acp child stdin unavailable".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("acp child stdout unavailable".into()))?;
+
+        let stdin_shared = Arc::new(Mutex::new(Some(BufWriter::new(stdin))));
+        let pending_rpc: Arc<Mutex<HashMap<u64, mpsc::SyncSender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_permissions: Arc<Mutex<HashMap<InteractionId, PendingPermission>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let in_flight_prompt: Arc<Mutex<Option<InFlightPrompt>>> = Arc::new(Mutex::new(None));
+        let translator = Arc::new(Mutex::new(AcpTranslator::new(Default::default())));
+
+        let reader_handle = spawn_reader(
+            stdout,
+            Arc::clone(&stdin_shared),
+            Arc::clone(&pending_rpc),
+            Arc::clone(&pending_permissions),
+            Arc::clone(&in_flight_prompt),
+            Arc::clone(&translator),
+            events_tx.clone(),
+        );
+
+        let mut session = Self {
+            stdin: stdin_shared,
+            session_id: SessionId::new("pending"),
+            child: Mutex::new(Some(child)),
+            pending_rpc,
+            pending_permissions,
+            in_flight_prompt,
+            translator,
+            events_tx,
+            req_seq: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            reader_handle: Mutex::new(Some(reader_handle)),
+        };
+
+        let _init_result = session.call_rpc(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": "minah",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }),
+        )?;
+
+        let mcp_servers = build_acp_mcp_servers(&spec.mcp_servers);
+        let session_result = if let Some(resume_id) = &spec.resume {
+            session.call_rpc(
+                "session/load",
+                json!({
+                    "sessionId": resume_id.as_str(),
+                    "cwd": spec.cwd.to_string_lossy(),
+                    "mcpServers": mcp_servers,
+                }),
+            )?
+        } else {
+            session.call_rpc(
+                "session/new",
+                json!({
+                    "cwd": spec.cwd.to_string_lossy(),
+                    "mcpServers": mcp_servers,
+                }),
+            )?
+        };
+
+        let (mut session_id, config, commands) = parse_acp_session_response(&session_result);
+        if let Some(resume_id) = &spec.resume
+            && session_result.get("sessionId").is_none()
+        {
+            session_id = resume_id.clone();
+        }
+        session.session_id = session_id.clone();
+        if let Ok(mut tr) = session.translator.lock() {
+            tr.update_config_snapshot(config.clone());
+        }
+
+        let _ = session.events_tx.send(HarnessEvent::SessionReady {
+            session_id,
+            config: config.clone(),
+            commands,
+        });
+        let _ = session.events_tx.send(HarnessEvent::SessionStateChanged {
+            state: SessionState::Idle,
+        });
+
+        let patch = SessionConfigPatch {
+            model: spec
+                .model
+                .clone()
+                .filter(|m| config.model.as_deref() != Some(m.as_str())),
+            mode: spec
+                .mode
+                .clone()
+                .filter(|m| config.mode.as_deref() != Some(m.as_str())),
+            thinking_level: None,
+            options: Default::default(),
+        };
+        if patch.model.is_some() || patch.mode.is_some() {
+            session.update_config(patch)?;
+        }
+
+        Ok(session)
+    }
+
+    fn next_id(&self) -> u64 {
+        self.req_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn write_frame(&self, frame: &Value) -> Result<(), HarnessError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(HarnessError::Closed);
+        }
+        write_json_line(&self.stdin, frame)
+    }
+
+    fn call_rpc(&self, method: &str, params: Value) -> Result<Value, HarnessError> {
+        let id = self.next_id();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut map = self
+                .pending_rpc
+                .lock()
+                .map_err(|_| HarnessError::Protocol("pending rpc map poisoned".into()))?;
+            map.insert(id, tx);
+        }
+
+        if let Err(err) = self.write_frame(&req) {
+            if let Ok(mut map) = self.pending_rpc.lock() {
+                map.remove(&id);
+            }
+            return Err(err);
+        }
+
+        let resp = match rx.recv_timeout(DEFAULT_ACP_TIMEOUT) {
+            Ok(v) => v,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut map) = self.pending_rpc.lock() {
+                    map.remove(&id);
+                }
+                return Err(HarnessError::Timeout(format!("acp {method}")));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(HarnessError::Closed),
+        };
+
+        if let Some(error) = resp.get("error") {
+            let code = error.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            let msg = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("json-rpc error");
+            if code == -32601 {
+                return Err(HarnessError::Unsupported(format!("{method}: {msg}")));
+            }
+            return Err(HarnessError::Protocol(format!("{method} ({code}): {msg}")));
+        }
+
+        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    fn send_notification(&self, method: &str, params: Value) -> Result<(), HarnessError> {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.write_frame(&frame)
+    }
+}
+
+impl HarnessSession for AcpSession {
+    fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    fn send_turn(&self, input: TurnInput) -> Result<TurnId, HarnessError> {
+        if input.mode != TurnMode::Normal {
+            return Err(HarnessError::Unsupported(
+                "acp does not support mid-turn steer or follow-up inputs".into(),
+            ));
+        }
+
+        let turn_id = TurnId::new(Uuid::new_v4().to_string());
+        let req_id = self.next_id();
+        let prompt = build_acp_prompt_blocks(&input.blocks);
+
+        {
+            let mut slot = self
+                .in_flight_prompt
+                .lock()
+                .map_err(|_| HarnessError::Protocol("in_flight_prompt mutex poisoned".into()))?;
+            if slot.is_some() {
+                return Err(HarnessError::InvalidArgument(
+                    "an acp turn is already in flight".into(),
+                ));
+            }
+            *slot = Some(InFlightPrompt {
+                jsonrpc_id: req_id,
+                turn_id: turn_id.clone(),
+            });
+        }
+
+        if let Ok(mut tr) = self.translator.lock() {
+            tr.begin_turn(turn_id.clone());
+        }
+        let _ = self.events_tx.send(HarnessEvent::SessionStateChanged {
+            state: SessionState::Running,
+        });
+        let _ = self.events_tx.send(HarnessEvent::TurnStarted {
+            turn_id: turn_id.clone(),
+        });
+
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": self.session_id.as_str(),
+                "prompt": prompt,
+            }
+        });
+
+        if let Err(err) = self.write_frame(&frame) {
+            if let Ok(mut slot) = self.in_flight_prompt.lock() {
+                *slot = None;
+            }
+            return Err(err);
+        }
+
+        Ok(turn_id)
+    }
+
+    fn interrupt(&self) -> Result<(), HarnessError> {
+        self.send_notification(
+            "session/cancel",
+            json!({
+                "sessionId": self.session_id.as_str(),
+            }),
+        )
+    }
+
+    fn respond_interaction(&self, resp: InteractionResponse) -> Result<(), HarnessError> {
+        let pending = {
+            let mut map = self
+                .pending_permissions
+                .lock()
+                .map_err(|_| HarnessError::Protocol("pending permissions mutex poisoned".into()))?;
+            map.remove(&resp.id)
+        };
+
+        let Some(pending) = pending else {
+            return Err(HarnessError::InvalidArgument(format!(
+                "unknown pending interaction id: {}",
+                resp.id
+            )));
+        };
+
+        let frame = build_acp_permission_response(&pending.jsonrpc_id, &resp, &pending.options)?;
+        self.write_frame(&frame)?;
+        let _ = self
+            .events_tx
+            .send(HarnessEvent::InteractionResolved { id: resp.id });
+        Ok(())
+    }
+
+    fn update_config(&self, patch: SessionConfigPatch) -> Result<(), HarnessError> {
+        if let Some(mode) = patch.mode {
+            let _ = self.call_rpc(
+                "session/set_mode",
+                json!({
+                    "sessionId": self.session_id.as_str(),
+                    "modeId": mode,
+                }),
+            )?;
+            if let Ok(mut tr) = self.translator.lock() {
+                let mut cfg = tr.current_config();
+                if cfg.mode.as_deref() != Some(mode.as_str()) {
+                    cfg.mode = Some(mode);
+                    tr.update_config_snapshot(cfg.clone());
+                    let _ = self.events_tx.send(HarnessEvent::ConfigUpdated(cfg));
+                }
+            }
+        }
+
+        if let Some(model) = patch.model {
+            let res = self.call_rpc(
+                "session/set_config_option",
+                json!({
+                    "sessionId": self.session_id.as_str(),
+                    "configId": "model",
+                    "value": model,
+                }),
+            );
+            if let Err(HarnessError::Unsupported(_)) = res {
+                let _ = self.call_rpc(
+                    "session/set_model",
+                    json!({
+                        "sessionId": self.session_id.as_str(),
+                        "modelId": model,
+                    }),
+                )?;
+            } else {
+                let _ = res?;
+            }
+            if let Ok(mut tr) = self.translator.lock() {
+                let mut cfg = tr.current_config();
+                cfg.model = Some(model);
+                tr.update_config_snapshot(cfg.clone());
+                let _ = self.events_tx.send(HarnessEvent::ConfigUpdated(cfg));
+            }
+        }
+
+        for (config_id, value) in patch.options {
+            let _ = self.call_rpc(
+                "session/set_config_option",
+                json!({
+                    "sessionId": self.session_id.as_str(),
+                    "configId": config_id,
+                    "value": value,
+                }),
+            )?;
+        }
+
+        if patch.thinking_level.is_some() {
+            return Err(HarnessError::Unsupported(
+                "acp does not expose a generic thinking_level setting; select a model or config option instead".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn send_extension(&self, namespace: &str, payload: Value) -> Result<Value, HarnessError> {
+        if namespace == "acp.rpc" {
+            let method = payload
+                .get("method")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    HarnessError::InvalidArgument(
+                        "acp.rpc payload requires a string 'method'".into(),
+                    )
+                })?;
+            let params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
+            return self.call_rpc(method, params);
+        }
+        Err(HarnessError::Unsupported(format!(
+            "unsupported acp extension namespace: {namespace}"
+        )))
+    }
+
+    fn close(&self) -> Result<(), HarnessError> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let _ = write_json_line(
+            &self.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/close",
+                "params": { "sessionId": self.session_id.as_str() }
+            }),
+        );
+        if let Ok(mut stdin_guard) = self.stdin.lock() {
+            let _ = stdin_guard.take();
+        }
+        if let Ok(mut child_guard) = self.child.lock()
+            && let Some(mut child) = child_guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Ok(mut handle_guard) = self.reader_handle.lock()
+            && let Some(handle) = handle_guard.take()
+        {
+            let _ = handle.join();
+        }
+        let _ = self.events_tx.send(HarnessEvent::SessionStateChanged {
+            state: SessionState::Closed,
+        });
+        Ok(())
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+fn write_json_line(
+    stdin: &Mutex<Option<BufWriter<ChildStdin>>>,
+    frame: &Value,
+) -> Result<(), HarnessError> {
+    let mut guard = stdin
+        .lock()
+        .map_err(|_| HarnessError::Protocol("stdin mutex poisoned".into()))?;
+    let Some(writer) = guard.as_mut() else {
+        return Err(HarnessError::Closed);
+    };
+    let line = serde_json::to_string(frame)?;
+    debug!(target: "minah.acp.rpc", "-> {line}");
+    writer.write_all(line.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn spawn_reader(
+    stdout: ChildStdout,
+    stdin: Arc<Mutex<Option<BufWriter<ChildStdin>>>>,
+    pending_rpc: Arc<Mutex<HashMap<u64, mpsc::SyncSender<Value>>>>,
+    pending_permissions: Arc<Mutex<HashMap<InteractionId, PendingPermission>>>,
+    in_flight_prompt: Arc<Mutex<Option<InFlightPrompt>>>,
+    translator: Arc<Mutex<AcpTranslator>>,
+    events_tx: mpsc::Sender<HarnessEvent>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            debug!(target: "minah.acp.rpc", "<- {trimmed}");
+            let frame: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(err) => {
+                    warn!(target: "minah.acp.rpc", "ignoring non-json stdout line: {err}");
+                    continue;
+                }
+            };
+
+            let has_method = frame.get("method").and_then(Value::as_str).is_some();
+            let has_id = frame.get("id").is_some();
+
+            if has_method && has_id {
+                // Server-to-client JSON-RPC request.
+                let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+                let jsonrpc_id = frame.get("id").cloned().unwrap_or(Value::Null);
+                let params = frame.get("params").cloned().unwrap_or(Value::Null);
+
+                if method == "session/request_permission" {
+                    let interaction_id = InteractionId::new(Uuid::new_v4().to_string());
+                    let request = if let Ok(tr) = translator.lock() {
+                        tr.translate_permission_request(interaction_id.clone(), &params)
+                    } else {
+                        continue;
+                    };
+                    let options = match &request.kind {
+                        crate::contract::InteractionKind::Permission { options, .. } => {
+                            options.clone()
+                        }
+                        _ => Vec::new(),
+                    };
+                    if let Ok(mut map) = pending_permissions.lock() {
+                        map.insert(
+                            interaction_id,
+                            PendingPermission {
+                                jsonrpc_id,
+                                options,
+                            },
+                        );
+                    }
+                    if events_tx
+                        .send(HarnessEvent::InteractionRequested(request))
+                        .is_err()
+                    {
+                        return;
+                    }
+                } else {
+                    // Reject unsupported client methods immediately so the ACP server never stalls.
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": jsonrpc_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("unsupported client method: {method}"),
+                        }
+                    });
+                    let _ = write_json_line(&stdin, &reply);
+                }
+                continue;
+            }
+
+            if has_method && !has_id {
+                // Server-to-client notification.
+                let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+                let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                let events = if let Ok(mut tr) = translator.lock() {
+                    tr.translate_notification(method, &params)
+                } else {
+                    Vec::new()
+                };
+                for evt in events {
+                    if events_tx.send(evt).is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            if !has_method && has_id {
+                // Response to a client JSON-RPC request.
+                let Some(id_num) = frame.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+
+                // Check if this completes an asynchronous `session/prompt` turn.
+                let completed_turn = if let Ok(mut slot) = in_flight_prompt.lock() {
+                    if slot.as_ref().is_some_and(|p| p.jsonrpc_id == id_num) {
+                        slot.take().map(|p| p.turn_id)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(turn_id) = completed_turn {
+                    let result_or_err = if let Some(err) = frame.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("session/prompt failed");
+                        let _ = events_tx.send(HarnessEvent::Notice {
+                            level: NoticeLevel::Error,
+                            message: msg.to_owned(),
+                        });
+                        Err(msg)
+                    } else {
+                        Ok(frame.get("result").unwrap_or(&Value::Null))
+                    };
+                    let events = if let Ok(mut tr) = translator.lock() {
+                        tr.finish_turn(turn_id, result_or_err)
+                    } else {
+                        Vec::new()
+                    };
+                    for evt in events {
+                        if events_tx.send(evt).is_err() {
+                            return;
+                        }
+                    }
+                    let _ = events_tx.send(HarnessEvent::SessionStateChanged {
+                        state: SessionState::Idle,
+                    });
+                    continue;
+                }
+
+                if let Ok(mut map) = pending_rpc.lock()
+                    && let Some(tx) = map.remove(&id_num)
+                {
+                    let _ = tx.send(frame);
+                }
+            }
+        }
+
+        if let Ok(mut map) = pending_rpc.lock() {
+            map.clear();
+        }
+    })
+}

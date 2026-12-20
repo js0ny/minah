@@ -1,0 +1,795 @@
+use std::collections::{BTreeMap, HashSet};
+
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::contract::{
+    CommandDescriptor, ContentBlock, HarnessEvent, InteractionAnswer, InteractionId,
+    InteractionKind, InteractionOption, InteractionRequest, InteractionResponse, ItemDelta, ItemId,
+    ItemKind, ItemStatus, McpServerConfig, MessageRole, ModeInfo, ModelInfo, SessionConfig,
+    SessionId, TurnId, TurnStatus, Usage,
+};
+use crate::error::HarnessError;
+
+pub struct AcpTranslator {
+    active_turn_id: Option<TurnId>,
+    active_text_item: Option<ItemId>,
+    active_reasoning_item: Option<ItemId>,
+    open_tools: HashSet<String>,
+    config: SessionConfig,
+}
+
+impl AcpTranslator {
+    pub fn new(initial_config: SessionConfig) -> Self {
+        Self {
+            active_turn_id: None,
+            active_text_item: None,
+            active_reasoning_item: None,
+            open_tools: HashSet::new(),
+            config: initial_config,
+        }
+    }
+
+    pub fn begin_turn(&mut self, turn_id: TurnId) {
+        self.active_turn_id = Some(turn_id);
+        self.active_text_item = None;
+        self.active_reasoning_item = None;
+        self.open_tools.clear();
+    }
+
+    pub fn current_turn_id(&self) -> Option<TurnId> {
+        self.active_turn_id.clone()
+    }
+
+    pub fn current_config(&self) -> SessionConfig {
+        self.config.clone()
+    }
+
+    pub fn update_config_snapshot(&mut self, config: SessionConfig) {
+        self.config = config;
+    }
+
+    pub fn finish_turn(
+        &mut self,
+        turn_id: TurnId,
+        result_or_error: Result<&Value, &str>,
+    ) -> Vec<HarnessEvent> {
+        let mut out = Vec::new();
+        self.flush_open_items(&turn_id, &mut out);
+        self.active_turn_id = None;
+
+        match result_or_error {
+            Ok(result) => {
+                let stop_reason = result.get("stopReason").and_then(Value::as_str);
+                let status = match stop_reason {
+                    Some("cancelled" | "canceled") => TurnStatus::Cancelled,
+                    Some("error" | "refusal") => TurnStatus::Failed,
+                    _ => TurnStatus::Completed,
+                };
+                let usage = extract_acp_usage(result);
+                out.push(HarnessEvent::TurnFinished {
+                    turn_id,
+                    status,
+                    usage,
+                });
+            }
+            Err(_) => {
+                out.push(HarnessEvent::TurnFinished {
+                    turn_id,
+                    status: TurnStatus::Failed,
+                    usage: None,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn translate_notification(&mut self, method: &str, params: &Value) -> Vec<HarnessEvent> {
+        if method != "session/update" {
+            return vec![HarnessEvent::Extension {
+                namespace: format!("acp.{method}"),
+                payload: params.clone(),
+            }];
+        }
+
+        let Some(update) = params.get("update") else {
+            return Vec::new();
+        };
+        let kind = update
+            .get("sessionUpdate")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut out = Vec::new();
+
+        match kind {
+            "agent_message_chunk" => {
+                let tid = self.ensure_turn(&mut out);
+                let text = extract_acp_content_text(update.get("content"));
+                self.finish_active_reasoning(&tid, &mut out);
+                let item_id = match &self.active_text_item {
+                    Some(id) => id.clone(),
+                    None => {
+                        let id = ItemId::new(Uuid::new_v4().to_string());
+                        self.active_text_item = Some(id.clone());
+                        out.push(HarnessEvent::ItemStarted {
+                            turn_id: tid.clone(),
+                            item_id: id.clone(),
+                            parent_item_id: None,
+                            kind: ItemKind::Message {
+                                role: MessageRole::Assistant,
+                            },
+                        });
+                        id
+                    }
+                };
+                if !text.is_empty() {
+                    out.push(HarnessEvent::ItemDelta {
+                        turn_id: tid,
+                        item_id,
+                        delta: ItemDelta::Text { text },
+                    });
+                }
+            }
+            "agent_thought_chunk" => {
+                let tid = self.ensure_turn(&mut out);
+                let text = extract_acp_content_text(update.get("content"));
+                self.finish_active_text(&tid, &mut out);
+                let item_id = match &self.active_reasoning_item {
+                    Some(id) => id.clone(),
+                    None => {
+                        let id = ItemId::new(Uuid::new_v4().to_string());
+                        self.active_reasoning_item = Some(id.clone());
+                        out.push(HarnessEvent::ItemStarted {
+                            turn_id: tid.clone(),
+                            item_id: id.clone(),
+                            parent_item_id: None,
+                            kind: ItemKind::Reasoning,
+                        });
+                        id
+                    }
+                };
+                if !text.is_empty() {
+                    out.push(HarnessEvent::ItemDelta {
+                        turn_id: tid,
+                        item_id,
+                        delta: ItemDelta::Reasoning { text },
+                    });
+                }
+            }
+            "user_message_chunk" => {
+                let tid = self.ensure_turn(&mut out);
+                let text = extract_acp_content_text(update.get("content"));
+                let item_id = ItemId::new(Uuid::new_v4().to_string());
+                out.push(HarnessEvent::ItemStarted {
+                    turn_id: tid.clone(),
+                    item_id: item_id.clone(),
+                    parent_item_id: None,
+                    kind: ItemKind::Message {
+                        role: MessageRole::User,
+                    },
+                });
+                if !text.is_empty() {
+                    out.push(HarnessEvent::ItemDelta {
+                        turn_id: tid.clone(),
+                        item_id: item_id.clone(),
+                        delta: ItemDelta::Text { text },
+                    });
+                }
+                out.push(HarnessEvent::ItemFinished {
+                    turn_id: tid,
+                    item_id,
+                    status: ItemStatus::Completed,
+                    output: None,
+                });
+            }
+            "tool_call" => {
+                let tid = self.ensure_turn(&mut out);
+                self.finish_active_text(&tid, &mut out);
+                self.finish_active_reasoning(&tid, &mut out);
+                let call_id = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let title = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let name = update
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| title.clone())
+                    .unwrap_or_else(|| "tool".to_owned());
+                let arguments = update.get("rawInput").cloned().unwrap_or(Value::Null);
+                if self.open_tools.insert(call_id.clone()) {
+                    out.push(HarnessEvent::ItemStarted {
+                        turn_id: tid.clone(),
+                        item_id: ItemId::new(call_id.clone()),
+                        parent_item_id: None,
+                        kind: ItemKind::ToolCall {
+                            name,
+                            arguments,
+                            title,
+                        },
+                    });
+                }
+                self.emit_tool_update_details(&tid, &call_id, update, &mut out);
+            }
+            "tool_call_update" => {
+                let tid = self.ensure_turn(&mut out);
+                let call_id = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                if !self.open_tools.contains(&call_id) {
+                    let title = update
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let name = update
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| title.clone())
+                        .unwrap_or_else(|| "tool".to_owned());
+                    self.open_tools.insert(call_id.clone());
+                    out.push(HarnessEvent::ItemStarted {
+                        turn_id: tid.clone(),
+                        item_id: ItemId::new(call_id.clone()),
+                        parent_item_id: None,
+                        kind: ItemKind::ToolCall {
+                            name,
+                            arguments: update.get("rawInput").cloned().unwrap_or(Value::Null),
+                            title,
+                        },
+                    });
+                }
+                self.emit_tool_update_details(&tid, &call_id, update, &mut out);
+            }
+            "current_mode_update" => {
+                if let Some(mode) = update.get("currentModeId").and_then(Value::as_str) {
+                    self.config.mode = Some(mode.to_owned());
+                    out.push(HarnessEvent::ConfigUpdated(self.config.clone()));
+                }
+            }
+            "config_option_update" | "config_options_update" => {
+                if let Some(options) = update.get("configOptions").and_then(Value::as_array) {
+                    apply_acp_config_options(&mut self.config, options);
+                    out.push(HarnessEvent::ConfigUpdated(self.config.clone()));
+                }
+            }
+            "available_commands_update" => {
+                out.push(HarnessEvent::Extension {
+                    namespace: "acp.available_commands".into(),
+                    payload: update.clone(),
+                });
+            }
+            "plan" => {
+                out.push(HarnessEvent::Extension {
+                    namespace: "acp.plan".into(),
+                    payload: update.clone(),
+                });
+            }
+            _ => {
+                out.push(HarnessEvent::Extension {
+                    namespace: "acp.update".into(),
+                    payload: update.clone(),
+                });
+            }
+        }
+
+        out
+    }
+
+    pub fn translate_permission_request(
+        &self,
+        interaction_id: InteractionId,
+        params: &Value,
+    ) -> InteractionRequest {
+        let tool_call = params.get("toolCall");
+        let item_id = tool_call
+            .and_then(|tc| tc.get("toolCallId"))
+            .and_then(Value::as_str)
+            .map(ItemId::new);
+        let title = tool_call
+            .and_then(|tc| tc.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("Permission requested")
+            .to_owned();
+        let description = tool_call
+            .and_then(|tc| tc.get("rawInput"))
+            .filter(|v| !v.is_null())
+            .map(|v| v.to_string());
+
+        let options = params
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|opt| {
+                        let id = opt.get("optionId").and_then(Value::as_str)?.to_owned();
+                        let label = opt
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&id)
+                            .to_owned();
+                        let kind = opt
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        Some(InteractionOption { id, label, kind })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        InteractionRequest {
+            id: interaction_id,
+            turn_id: self.active_turn_id.clone(),
+            item_id,
+            kind: InteractionKind::Permission {
+                title,
+                description,
+                options,
+            },
+        }
+    }
+
+    fn emit_tool_update_details(
+        &mut self,
+        turn_id: &TurnId,
+        call_id: &str,
+        update: &Value,
+        out: &mut Vec<HarnessEvent>,
+    ) {
+        let status_str = update.get("status").and_then(Value::as_str);
+        let is_error = matches!(status_str, Some("failed" | "error"));
+
+        if let Some(content) = update.get("content").and_then(Value::as_array) {
+            for item in content {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("diff") => {
+                        let path = item
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let old_text = item
+                            .get("oldText")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let new_text = item
+                            .get("newText")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        out.push(HarnessEvent::ItemDelta {
+                            turn_id: turn_id.clone(),
+                            item_id: ItemId::new(call_id),
+                            delta: ItemDelta::Diff {
+                                path,
+                                old_text,
+                                new_text,
+                            },
+                        });
+                    }
+                    _ => {
+                        out.push(HarnessEvent::ItemDelta {
+                            turn_id: turn_id.clone(),
+                            item_id: ItemId::new(call_id),
+                            delta: ItemDelta::ToolOutput {
+                                output: item.clone(),
+                                is_error,
+                            },
+                        });
+                    }
+                }
+            }
+        } else if let Some(raw_output) = update.get("rawOutput")
+            && !raw_output.is_null()
+        {
+            out.push(HarnessEvent::ItemDelta {
+                turn_id: turn_id.clone(),
+                item_id: ItemId::new(call_id),
+                delta: ItemDelta::ToolOutput {
+                    output: raw_output.clone(),
+                    is_error,
+                },
+            });
+        }
+
+        match status_str {
+            Some("completed") => {
+                self.open_tools.remove(call_id);
+                out.push(HarnessEvent::ItemFinished {
+                    turn_id: turn_id.clone(),
+                    item_id: ItemId::new(call_id),
+                    status: ItemStatus::Completed,
+                    output: update.get("rawOutput").cloned(),
+                });
+            }
+            Some("failed" | "error") => {
+                self.open_tools.remove(call_id);
+                out.push(HarnessEvent::ItemFinished {
+                    turn_id: turn_id.clone(),
+                    item_id: ItemId::new(call_id),
+                    status: ItemStatus::Failed,
+                    output: update.get("rawOutput").cloned(),
+                });
+            }
+            Some("cancelled" | "canceled") => {
+                self.open_tools.remove(call_id);
+                out.push(HarnessEvent::ItemFinished {
+                    turn_id: turn_id.clone(),
+                    item_id: ItemId::new(call_id),
+                    status: ItemStatus::Cancelled,
+                    output: update.get("rawOutput").cloned(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_turn(&mut self, out: &mut Vec<HarnessEvent>) -> TurnId {
+        if let Some(tid) = &self.active_turn_id {
+            return tid.clone();
+        }
+        let tid = TurnId::new(Uuid::new_v4().to_string());
+        self.active_turn_id = Some(tid.clone());
+        out.push(HarnessEvent::TurnStarted {
+            turn_id: tid.clone(),
+        });
+        tid
+    }
+
+    fn finish_active_text(&mut self, turn_id: &TurnId, out: &mut Vec<HarnessEvent>) {
+        if let Some(item_id) = self.active_text_item.take() {
+            out.push(HarnessEvent::ItemFinished {
+                turn_id: turn_id.clone(),
+                item_id,
+                status: ItemStatus::Completed,
+                output: None,
+            });
+        }
+    }
+
+    fn finish_active_reasoning(&mut self, turn_id: &TurnId, out: &mut Vec<HarnessEvent>) {
+        if let Some(item_id) = self.active_reasoning_item.take() {
+            out.push(HarnessEvent::ItemFinished {
+                turn_id: turn_id.clone(),
+                item_id,
+                status: ItemStatus::Completed,
+                output: None,
+            });
+        }
+    }
+
+    fn flush_open_items(&mut self, turn_id: &TurnId, out: &mut Vec<HarnessEvent>) {
+        self.finish_active_text(turn_id, out);
+        self.finish_active_reasoning(turn_id, out);
+        let mut remaining: Vec<String> = self.open_tools.drain().collect();
+        remaining.sort();
+        for call_id in remaining {
+            out.push(HarnessEvent::ItemFinished {
+                turn_id: turn_id.clone(),
+                item_id: ItemId::new(call_id),
+                status: ItemStatus::Completed,
+                output: None,
+            });
+        }
+    }
+}
+
+pub fn build_acp_prompt_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
+    blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text { text } => json!({
+                "type": "text",
+                "text": text,
+            }),
+            ContentBlock::Blob {
+                mime_type,
+                data_base64,
+            } => {
+                if mime_type.starts_with("image/") {
+                    json!({
+                        "type": "image",
+                        "mimeType": mime_type,
+                        "data": data_base64,
+                    })
+                } else if mime_type.starts_with("audio/") {
+                    json!({
+                        "type": "audio",
+                        "mimeType": mime_type,
+                        "data": data_base64,
+                    })
+                } else {
+                    json!({
+                        "type": "resource",
+                        "resource": {
+                            "uri": "data:application/octet-stream",
+                            "mimeType": mime_type,
+                            "blob": data_base64,
+                        }
+                    })
+                }
+            }
+            ContentBlock::Resource {
+                uri,
+                label,
+                inline_text,
+                ..
+            } => {
+                if let Some(text) = inline_text {
+                    json!({
+                        "type": "resource",
+                        "resource": {
+                            "uri": uri,
+                            "text": text,
+                        }
+                    })
+                } else {
+                    json!({
+                        "type": "resource_link",
+                        "uri": uri,
+                        "name": label.as_deref().unwrap_or(uri.as_str()),
+                    })
+                }
+            }
+        })
+        .collect()
+}
+
+pub fn build_acp_mcp_servers(servers: &[McpServerConfig]) -> Vec<Value> {
+    servers
+        .iter()
+        .map(|srv| match srv {
+            McpServerConfig::Stdio {
+                name,
+                command,
+                args,
+                env,
+            } => {
+                let env_arr: Vec<Value> = env
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                json!({
+                    "name": name,
+                    "command": command,
+                    "args": args,
+                    "env": env_arr,
+                })
+            }
+            McpServerConfig::Http { name, url, headers } => {
+                let headers_arr: Vec<Value> = headers
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                json!({
+                    "type": "http",
+                    "name": name,
+                    "url": url,
+                    "headers": headers_arr,
+                })
+            }
+        })
+        .collect()
+}
+
+pub fn build_acp_permission_response(
+    jsonrpc_id: &Value,
+    resp: &InteractionResponse,
+    available_options: &[InteractionOption],
+) -> Result<Value, HarnessError> {
+    let outcome = match &resp.answer {
+        InteractionAnswer::Selected { option_id } => json!({
+            "outcome": "selected",
+            "optionId": option_id,
+        }),
+        InteractionAnswer::Cancelled => json!({
+            "outcome": "cancelled",
+        }),
+        InteractionAnswer::Confirmed { confirmed: true } => {
+            let option_id = available_options
+                .iter()
+                .find(|o| o.kind.as_deref().is_some_and(|k| k.starts_with("allow")))
+                .or_else(|| available_options.first())
+                .map(|o| o.id.as_str())
+                .unwrap_or("allow_once");
+            json!({
+                "outcome": "selected",
+                "optionId": option_id,
+            })
+        }
+        InteractionAnswer::Confirmed { confirmed: false } => json!({
+            "outcome": "cancelled",
+        }),
+        InteractionAnswer::Custom { payload } => payload.clone(),
+        InteractionAnswer::Text { .. } => {
+            return Err(HarnessError::InvalidArgument(
+                "acp permission requests expect selected, confirmed, or cancelled answers".into(),
+            ));
+        }
+    };
+
+    Ok(json!({
+        "jsonrpc": "2.0",
+        "id": jsonrpc_id,
+        "result": {
+            "outcome": outcome,
+        }
+    }))
+}
+
+pub fn parse_acp_session_response(
+    result: &Value,
+) -> (SessionId, SessionConfig, Vec<CommandDescriptor>) {
+    let session_id = result
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(SessionId::new)
+        .unwrap_or_else(|| SessionId::new(Uuid::new_v4().to_string()));
+
+    let mut config = SessionConfig::default();
+
+    if let Some(models) = result.get("models") {
+        config.model = models
+            .get("currentModelId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(arr) = models.get("availableModels").and_then(Value::as_array) {
+            config.available_models = arr
+                .iter()
+                .filter_map(|m| {
+                    let id = m.get("modelId").and_then(Value::as_str)?.to_owned();
+                    Some(ModelInfo {
+                        id,
+                        provider: None,
+                        name: m.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
+                    })
+                })
+                .collect();
+        }
+    }
+
+    if let Some(modes) = result.get("modes") {
+        config.mode = modes
+            .get("currentModeId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(arr) = modes.get("availableModes").and_then(Value::as_array) {
+            config.available_modes = arr
+                .iter()
+                .filter_map(|m| {
+                    let id = m.get("id").and_then(Value::as_str)?.to_owned();
+                    Some(ModeInfo {
+                        id,
+                        name: m.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
+                        description: m
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                    })
+                })
+                .collect();
+        }
+    }
+
+    if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
+        apply_acp_config_options(&mut config, options);
+    }
+
+    let commands = result
+        .get("availableCommands")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    let name = c.get("name").and_then(Value::as_str)?.to_owned();
+                    Some(CommandDescriptor {
+                        name,
+                        description: c
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        source: None,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    (session_id, config, commands)
+}
+
+fn apply_acp_config_options(config: &mut SessionConfig, options: &[Value]) {
+    let mut extras: BTreeMap<String, Value> = config.extra.clone();
+    for opt in options {
+        let Some(id) = opt.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let current = opt.get("currentValue").cloned();
+        match id {
+            "model" => {
+                if let Some(Value::String(v)) = &current {
+                    config.model = Some(v.clone());
+                }
+            }
+            "mode" => {
+                if let Some(Value::String(v)) = &current {
+                    config.mode = Some(v.clone());
+                }
+            }
+            _ => {
+                if let Some(v) = current {
+                    extras.insert(id.to_owned(), v);
+                }
+            }
+        }
+    }
+    config.extra = extras;
+}
+
+fn extract_acp_content_text(content: Option<&Value>) -> String {
+    let Some(content) = content else {
+        return String::new();
+    };
+    if let Some(text) = content.get("text").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    if let Some(arr) = content.as_array() {
+        return arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("");
+    }
+    String::new()
+}
+
+fn extract_acp_usage(result: &Value) -> Option<Usage> {
+    let usage = result
+        .get("usage")
+        .or_else(|| result.get("_meta").and_then(|m| m.get("usage")))
+        .or_else(|| {
+            result
+                .get("_meta")
+                .and_then(|m| m.get("antigravity"))
+                .and_then(|a| a.get("usage"))
+        })?;
+    let obj = usage.as_object()?;
+    Some(Usage {
+        input_tokens: obj
+            .get("inputTokens")
+            .or_else(|| obj.get("input_tokens"))
+            .and_then(Value::as_u64),
+        output_tokens: obj
+            .get("outputTokens")
+            .or_else(|| obj.get("output_tokens"))
+            .and_then(Value::as_u64),
+        cache_read_tokens: obj
+            .get("cacheReadTokens")
+            .or_else(|| obj.get("cache_read_tokens"))
+            .and_then(Value::as_u64),
+        cache_write_tokens: obj
+            .get("cacheWriteTokens")
+            .or_else(|| obj.get("cache_write_tokens"))
+            .and_then(Value::as_u64),
+        reasoning_tokens: obj
+            .get("reasoningTokens")
+            .or_else(|| obj.get("reasoning_tokens"))
+            .and_then(Value::as_u64),
+        total_tokens: obj
+            .get("totalTokens")
+            .or_else(|| obj.get("total_tokens"))
+            .and_then(Value::as_u64),
+        cost_usd: obj
+            .get("costUsd")
+            .or_else(|| obj.get("cost_usd"))
+            .and_then(Value::as_f64),
+    })
+}

@@ -1,0 +1,29 @@
+[package]
+name = "minah"
+version = "0.1.0"
+edition = "2024"
+description = "Application-agnostic contract and provider runtime for heterogeneous agent harnesses"
+
+[lib]
+name = "minah"
+path = "src/lib.rs"
+
+[[bin]]
+name = "minah"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+dirs = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
