@@ -201,7 +201,11 @@ impl AcpTranslator {
                     .map(ToOwned::to_owned)
                     .or_else(|| title.clone())
                     .unwrap_or_else(|| "tool".to_owned());
-                let arguments = update.get("rawInput").cloned().unwrap_or(Value::Null);
+                let arguments = update
+                    .get("rawInput")
+                    .or_else(|| update.get("args"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 if self.open_tools.insert(call_id.clone()) {
                     out.push(HarnessEvent::ItemStarted {
                         turn_id: tid.clone(),
@@ -241,7 +245,11 @@ impl AcpTranslator {
                         parent_item_id: None,
                         kind: ItemKind::ToolCall {
                             name,
-                            arguments: update.get("rawInput").cloned().unwrap_or(Value::Null),
+                            arguments: update
+                                .get("rawInput")
+                                .or_else(|| update.get("args"))
+                                .cloned()
+                                .unwrap_or(Value::Null),
                             title,
                         },
                     });
@@ -333,6 +341,26 @@ impl AcpTranslator {
                 title,
                 description,
                 options,
+            },
+        }
+    }
+
+    pub fn translate_elicitation_request(
+        &self,
+        interaction_id: InteractionId,
+        params: &Value,
+    ) -> InteractionRequest {
+        let item_id = params
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .map(ItemId::new);
+        InteractionRequest {
+            id: interaction_id,
+            turn_id: self.active_turn_id.clone(),
+            item_id,
+            kind: InteractionKind::Custom {
+                method: "elicitation/create".to_owned(),
+                payload: params.clone(),
             },
         }
     }
@@ -625,6 +653,31 @@ pub fn build_acp_permission_response(
     }))
 }
 
+pub fn build_acp_elicitation_response(
+    jsonrpc_id: &Value,
+    resp: &InteractionResponse,
+) -> Result<Value, HarnessError> {
+    let result = match &resp.answer {
+        InteractionAnswer::Custom { payload } => payload.clone(),
+        InteractionAnswer::Cancelled => json!({ "action": "cancel" }),
+        InteractionAnswer::Confirmed { confirmed: false } => json!({ "action": "decline" }),
+        InteractionAnswer::Confirmed { confirmed: true } => {
+            json!({ "action": "accept", "content": {} })
+        }
+        InteractionAnswer::Selected { .. } | InteractionAnswer::Text { .. } => {
+            return Err(HarnessError::InvalidArgument(
+                "acp elicitation requests expect custom, confirmed, or cancelled answers".into(),
+            ));
+        }
+    };
+
+    Ok(json!({
+        "jsonrpc": "2.0",
+        "id": jsonrpc_id,
+        "result": result,
+    }))
+}
+
 pub fn parse_acp_session_response(
     result: &Value,
 ) -> (SessionId, SessionConfig, Vec<CommandDescriptor>) {
@@ -792,4 +845,76 @@ fn extract_acp_usage(result: &Value) -> Option<Usage> {
             .or_else(|| obj.get("cost_usd"))
             .and_then(Value::as_f64),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_and_responds_to_acp_elicitation_create() {
+        let translator = AcpTranslator::new(SessionConfig::default());
+        let params = json!({
+            "sessionId": "s1",
+            "toolCallId": "call_99",
+            "mode": "form",
+            "message": "The agent has 1 question.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Pick one",
+                        "oneOf": [{ "const": "1", "title": "A" }]
+                    }
+                }
+            }
+        });
+
+        let req = translator.translate_elicitation_request(InteractionId::new("ix-1"), &params);
+        assert_eq!(req.item_id, Some(ItemId::new("call_99")));
+        assert_eq!(
+            req.kind,
+            InteractionKind::Custom {
+                method: "elicitation/create".into(),
+                payload: params,
+            }
+        );
+
+        let accept = build_acp_elicitation_response(
+            &json!("1"),
+            &InteractionResponse {
+                id: InteractionId::new("ix-1"),
+                answer: InteractionAnswer::Custom {
+                    payload: json!({ "action": "accept", "content": { "q1": "1" } }),
+                },
+            },
+        )
+        .expect("accept frame");
+        assert_eq!(
+            accept,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "1",
+                "result": { "action": "accept", "content": { "q1": "1" } }
+            })
+        );
+
+        let cancel = build_acp_elicitation_response(
+            &json!("2"),
+            &InteractionResponse {
+                id: InteractionId::new("ix-2"),
+                answer: InteractionAnswer::Cancelled,
+            },
+        )
+        .expect("cancel frame");
+        assert_eq!(
+            cancel,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "2",
+                "result": { "action": "cancel" }
+            })
+        );
+    }
 }

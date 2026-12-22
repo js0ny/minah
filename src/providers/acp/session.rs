@@ -17,15 +17,20 @@ use crate::contract::{
 use crate::error::HarnessError;
 use crate::provider::HarnessSession;
 use crate::providers::acp::protocol::{
-    AcpTranslator, build_acp_mcp_servers, build_acp_permission_response, build_acp_prompt_blocks,
-    parse_acp_session_response,
+    AcpTranslator, build_acp_elicitation_response, build_acp_mcp_servers,
+    build_acp_permission_response, build_acp_prompt_blocks, parse_acp_session_response,
 };
 
 const DEFAULT_ACP_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct PendingPermission {
-    jsonrpc_id: Value,
-    options: Vec<InteractionOption>,
+enum PendingInteraction {
+    Permission {
+        jsonrpc_id: Value,
+        options: Vec<InteractionOption>,
+    },
+    Elicitation {
+        jsonrpc_id: Value,
+    },
 }
 
 struct InFlightPrompt {
@@ -38,7 +43,7 @@ pub struct AcpSession {
     session_id: SessionId,
     child: Mutex<Option<Child>>,
     pending_rpc: Arc<Mutex<HashMap<u64, mpsc::SyncSender<Value>>>>,
-    pending_permissions: Arc<Mutex<HashMap<InteractionId, PendingPermission>>>,
+    pending_interactions: Arc<Mutex<HashMap<InteractionId, PendingInteraction>>>,
     in_flight_prompt: Arc<Mutex<Option<InFlightPrompt>>>,
     translator: Arc<Mutex<AcpTranslator>>,
     events_tx: mpsc::Sender<HarnessEvent>,
@@ -65,19 +70,23 @@ impl AcpSession {
         let stdin_shared = Arc::new(Mutex::new(Some(BufWriter::new(stdin))));
         let pending_rpc: Arc<Mutex<HashMap<u64, mpsc::SyncSender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let pending_permissions: Arc<Mutex<HashMap<InteractionId, PendingPermission>>> =
+        let pending_interactions: Arc<Mutex<HashMap<InteractionId, PendingInteraction>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let in_flight_prompt: Arc<Mutex<Option<InFlightPrompt>>> = Arc::new(Mutex::new(None));
         let translator = Arc::new(Mutex::new(AcpTranslator::new(Default::default())));
+        let suppressing_history_replay = Arc::new(AtomicBool::new(spec.resume.is_some()));
 
         let reader_handle = spawn_reader(
             stdout,
-            Arc::clone(&stdin_shared),
-            Arc::clone(&pending_rpc),
-            Arc::clone(&pending_permissions),
-            Arc::clone(&in_flight_prompt),
-            Arc::clone(&translator),
-            events_tx.clone(),
+            ReaderState {
+                stdin: Arc::clone(&stdin_shared),
+                pending_rpc: Arc::clone(&pending_rpc),
+                pending_interactions: Arc::clone(&pending_interactions),
+                in_flight_prompt: Arc::clone(&in_flight_prompt),
+                translator: Arc::clone(&translator),
+                suppressing_history_replay: Arc::clone(&suppressing_history_replay),
+                events_tx: events_tx.clone(),
+            },
         );
 
         let mut session = Self {
@@ -85,7 +94,7 @@ impl AcpSession {
             session_id: SessionId::new("pending"),
             child: Mutex::new(Some(child)),
             pending_rpc,
-            pending_permissions,
+            pending_interactions,
             in_flight_prompt,
             translator,
             events_tx,
@@ -98,7 +107,11 @@ impl AcpSession {
             "initialize",
             json!({
                 "protocolVersion": 1,
-                "clientCapabilities": {},
+                "clientCapabilities": {
+                    "elicitation": {
+                        "form": {}
+                    }
+                },
                 "clientInfo": {
                     "name": "minah",
                     "version": env!("CARGO_PKG_VERSION"),
@@ -108,14 +121,18 @@ impl AcpSession {
 
         let mcp_servers = build_acp_mcp_servers(&spec.mcp_servers);
         let session_result = if let Some(resume_id) = &spec.resume {
-            session.call_rpc(
+            let res = session.call_rpc(
                 "session/load",
                 json!({
                     "sessionId": resume_id.as_str(),
                     "cwd": spec.cwd.to_string_lossy(),
                     "mcpServers": mcp_servers,
                 }),
-            )?
+            );
+            // ACP replays the entire conversation via `session/update` before `session/load` returns;
+            // re-enable normal live translation once loading completes.
+            suppressing_history_replay.store(false, Ordering::Release);
+            res?
         } else {
             session.call_rpc(
                 "session/new",
@@ -311,9 +328,9 @@ impl HarnessSession for AcpSession {
     fn respond_interaction(&self, resp: InteractionResponse) -> Result<(), HarnessError> {
         let pending = {
             let mut map = self
-                .pending_permissions
+                .pending_interactions
                 .lock()
-                .map_err(|_| HarnessError::Protocol("pending permissions mutex poisoned".into()))?;
+                .map_err(|_| HarnessError::Protocol("pending interactions mutex poisoned".into()))?;
             map.remove(&resp.id)
         };
 
@@ -324,7 +341,15 @@ impl HarnessSession for AcpSession {
             )));
         };
 
-        let frame = build_acp_permission_response(&pending.jsonrpc_id, &resp, &pending.options)?;
+        let frame = match pending {
+            PendingInteraction::Permission {
+                jsonrpc_id,
+                options,
+            } => build_acp_permission_response(&jsonrpc_id, &resp, &options)?,
+            PendingInteraction::Elicitation { jsonrpc_id } => {
+                build_acp_elicitation_response(&jsonrpc_id, &resp)?
+            }
+        };
         self.write_frame(&frame)?;
         let _ = self
             .events_tx
@@ -474,15 +499,26 @@ fn write_json_line(
     Ok(())
 }
 
-fn spawn_reader(
-    stdout: ChildStdout,
+struct ReaderState {
     stdin: Arc<Mutex<Option<BufWriter<ChildStdin>>>>,
     pending_rpc: Arc<Mutex<HashMap<u64, mpsc::SyncSender<Value>>>>,
-    pending_permissions: Arc<Mutex<HashMap<InteractionId, PendingPermission>>>,
+    pending_interactions: Arc<Mutex<HashMap<InteractionId, PendingInteraction>>>,
     in_flight_prompt: Arc<Mutex<Option<InFlightPrompt>>>,
     translator: Arc<Mutex<AcpTranslator>>,
+    suppressing_history_replay: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,
-) -> JoinHandle<()> {
+}
+
+fn spawn_reader(stdout: ChildStdout, state: ReaderState) -> JoinHandle<()> {
+    let ReaderState {
+        stdin,
+        pending_rpc,
+        pending_interactions,
+        in_flight_prompt,
+        translator,
+        suppressing_history_replay,
+        events_tx,
+    } = state;
     thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
@@ -524,13 +560,32 @@ fn spawn_reader(
                         }
                         _ => Vec::new(),
                     };
-                    if let Ok(mut map) = pending_permissions.lock() {
+                    if let Ok(mut map) = pending_interactions.lock() {
                         map.insert(
                             interaction_id,
-                            PendingPermission {
+                            PendingInteraction::Permission {
                                 jsonrpc_id,
                                 options,
                             },
+                        );
+                    }
+                    if events_tx
+                        .send(HarnessEvent::InteractionRequested(request))
+                        .is_err()
+                    {
+                        return;
+                    }
+                } else if method == "elicitation/create" {
+                    let interaction_id = InteractionId::new(Uuid::new_v4().to_string());
+                    let request = if let Ok(tr) = translator.lock() {
+                        tr.translate_elicitation_request(interaction_id.clone(), &params)
+                    } else {
+                        continue;
+                    };
+                    if let Ok(mut map) = pending_interactions.lock() {
+                        map.insert(
+                            interaction_id,
+                            PendingInteraction::Elicitation { jsonrpc_id },
                         );
                     }
                     if events_tx
@@ -558,6 +613,11 @@ fn spawn_reader(
                 // Server-to-client notification.
                 let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
                 let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                if suppressing_history_replay.load(Ordering::Acquire)
+                    && is_history_replay_notification(method, &params)
+                {
+                    continue;
+                }
                 let events = if let Ok(mut tr) = translator.lock() {
                     tr.translate_notification(method, &params)
                 } else {
@@ -630,4 +690,53 @@ fn spawn_reader(
             map.clear();
         }
     })
+}
+
+fn is_history_replay_notification(method: &str, params: &Value) -> bool {
+    if method != "session/update" {
+        return false;
+    }
+    matches!(
+        params
+            .get("update")
+            .and_then(|u| u.get("sessionUpdate"))
+            .and_then(Value::as_str),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+                | "usage_update"
+        )
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_only_conversation_replay_updates_during_session_load() {
+        let replay = json!({
+            "update": { "sessionUpdate": "agent_message_chunk", "content": { "text": "old" } }
+        });
+        assert!(is_history_replay_notification("session/update", &replay));
+
+        let tool_replay = json!({
+            "update": { "sessionUpdate": "tool_call", "toolCallId": "call_1" }
+        });
+        assert!(is_history_replay_notification("session/update", &tool_replay));
+
+        let commands = json!({
+            "update": { "sessionUpdate": "available_commands_update", "availableCommands": [] }
+        });
+        assert!(!is_history_replay_notification("session/update", &commands));
+
+        let config = json!({
+            "update": { "sessionUpdate": "config_option_update", "configOptions": [] }
+        });
+        assert!(!is_history_replay_notification("session/update", &config));
+    }
 }
