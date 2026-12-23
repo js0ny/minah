@@ -31,6 +31,7 @@ pub struct PiRpcTranslator {
     last_usage: Option<Usage>,
     last_stop_reason: Option<String>,
     config: SessionConfig,
+    context_window: Option<u64>,
 }
 
 impl PiRpcTranslator {
@@ -44,7 +45,19 @@ impl PiRpcTranslator {
             last_usage: None,
             last_stop_reason: None,
             config: initial_config,
+            context_window: None,
         }
+    }
+
+    /// The active model's window, attached to every turn's usage.
+    pub fn set_context_window(&mut self, window: Option<u64>) {
+        self.context_window = window;
+    }
+
+    fn take_usage(&mut self) -> Option<Usage> {
+        let mut usage = self.last_usage.take().unwrap_or_default();
+        usage.context_window = self.context_window;
+        (usage != Usage::default()).then_some(usage)
     }
 
     pub fn set_pending_turn_id(&mut self, turn_id: TurnId) {
@@ -77,7 +90,7 @@ impl PiRpcTranslator {
                     out.push(HarnessEvent::TurnFinished {
                         turn_id: tid,
                         status: stop_reason_to_turn_status(self.last_stop_reason.as_deref()),
-                        usage: self.last_usage.take(),
+                        usage: self.take_usage(),
                     });
                     self.last_stop_reason = None;
                 }
@@ -107,7 +120,7 @@ impl PiRpcTranslator {
                     out.push(HarnessEvent::TurnFinished {
                         turn_id: tid,
                         status: stop_reason_to_turn_status(self.last_stop_reason.as_deref()),
-                        usage: self.last_usage.take(),
+                        usage: self.take_usage(),
                     });
                     self.last_stop_reason = None;
                 }
@@ -775,11 +788,18 @@ pub fn parse_pi_models(data: &Value) -> Vec<ModelInfo> {
                             .get("name")
                             .and_then(Value::as_str)
                             .map(ToOwned::to_owned),
+                        context_window: model_context_window(item),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `contextWindow` of a Pi model object, as `get_state`, `set_model` and
+/// `get_available_models` return it.
+pub fn model_context_window(model: &Value) -> Option<u64> {
+    model.get("contextWindow").and_then(Value::as_u64)
 }
 
 fn extract_text_from_message(msg: &Value) -> String {
@@ -863,6 +883,7 @@ impl PiSession {
         session.session_id = session_id.clone();
         if let Ok(mut tr) = session.translator.lock() {
             tr.update_config_snapshot(config.clone());
+            tr.set_context_window(state_resp.get("model").and_then(model_context_window));
         }
 
         let _ = session.events_tx.send(HarnessEvent::SessionReady {
@@ -1070,6 +1091,13 @@ impl HarnessSession for PiSession {
                 } else {
                     cfg.model = Some(model_spec);
                 }
+                let window = model_context_window(&data).or_else(|| {
+                    cfg.available_models
+                        .iter()
+                        .find(|m| m.id == model_id)
+                        .and_then(|m| m.context_window)
+                });
+                tr.set_context_window(window);
                 tr.update_config_snapshot(cfg.clone());
                 let _ = self.events_tx.send(HarnessEvent::ConfigUpdated(cfg));
             }
@@ -1196,4 +1224,38 @@ fn spawn_reader(
             map.clear();
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_and_turn_usage_carry_the_context_window() {
+        let models = parse_pi_models(&json!({ "models": [
+            { "id": "m1", "provider": "p", "name": "M1", "contextWindow": 272000 },
+            { "id": "m2", "provider": "p" },
+        ] }));
+        assert_eq!(models[0].context_window, Some(272000));
+        assert_eq!(models[1].context_window, None);
+
+        let mut tr = PiRpcTranslator::new(SessionConfig::default());
+        tr.set_context_window(model_context_window(
+            &json!({ "id": "m1", "contextWindow": 272000 }),
+        ));
+        tr.set_pending_turn_id(TurnId::new("t1"));
+        tr.translate_frame(&json!({ "type": "turn_start" }));
+        let events = tr.translate_frame(&json!({ "type": "turn_end", "message": {
+            "role": "assistant", "stopReason": "stop",
+            "usage": { "input": 20, "output": 5, "cacheRead": 100, "cacheWrite": 10, "totalTokens": 135 } } }));
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                HarnessEvent::TurnFinished { usage, .. } => usage.clone(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(usage.context_tokens, Some(135));
+        assert_eq!(usage.context_window, Some(272000));
+    }
 }

@@ -27,7 +27,7 @@ fn run(tr: &mut CodexTranslator, frames: Vec<(String, Value)>) -> Vec<HarnessEve
         .collect()
 }
 
-fn usage_note(total: u64, input: u64, cached: u64, output: u64) -> (String, Value) {
+fn usage_note(total: u64, input: u64, cached: u64, output: u64, last: u64) -> (String, Value) {
     (
         "thread/tokenUsage/updated".into(),
         json!({
@@ -39,9 +39,10 @@ fn usage_note(total: u64, input: u64, cached: u64, output: u64) -> (String, Valu
                     "cacheWriteInputTokens": 0, "outputTokens": output, "reasoningOutputTokens": 0,
                 },
                 "last": {
-                    "totalTokens": 0, "inputTokens": 0, "cachedInputTokens": 0,
+                    "totalTokens": last, "inputTokens": last, "cachedInputTokens": 0,
                     "outputTokens": 0, "reasoningOutputTokens": 0,
                 },
+                "modelContextWindow": 258400,
             },
         }),
     )
@@ -127,12 +128,14 @@ fn handshake_builds_models_efforts_profiles_plan_and_skills() {
             ModelInfo {
                 id: "gpt-a".into(),
                 provider: None,
-                name: Some("GPT-A".into())
+                name: Some("GPT-A".into()),
+                context_window: None,
             },
             ModelInfo {
                 id: "gpt-b".into(),
                 provider: None,
-                name: Some("GPT-B".into())
+                name: Some("GPT-B".into()),
+                context_window: None,
             },
         ]
     );
@@ -270,8 +273,15 @@ fn user_input_maps_text_images_resources_and_skills() {
 #[test]
 fn streams_text_reasoning_commands_file_changes_and_usage() {
     let mut tr = CodexTranslator::new(THREAD);
-    // Usage reported on resume belongs to an old turn and only sets the baseline.
-    run(&mut tr, vec![usage_note(1000, 900, 400, 100)]);
+    // Usage reported on resume belongs to an old turn: it sets the spend baseline, and its
+    // context occupancy is what the resumed thread holds now.
+    assert_eq!(
+        run(&mut tr, vec![usage_note(1000, 900, 400, 100, 700)]),
+        vec![HarnessEvent::Extension {
+            namespace: "context_usage".into(),
+            payload: json!({ "context_tokens": 700, "context_window": 258400 }),
+        }]
+    );
     let events = run(
         &mut tr,
         vec![
@@ -357,7 +367,7 @@ fn streams_text_reasoning_commands_file_changes_and_usage() {
                     ],
                 }),
             ),
-            usage_note(1600, 1400, 600, 200),
+            usage_note(1600, 1400, 600, 200, 900),
             (
                 "turn/completed".into(),
                 json!({ "threadId": THREAD, "turn": { "id": "turn-1", "status": "completed", "items": [] } }),
@@ -482,6 +492,10 @@ fn streams_text_reasoning_commands_file_changes_and_usage() {
             status: ItemStatus::Completed,
             output: None,
         },
+        HarnessEvent::Extension {
+            namespace: "context_usage".into(),
+            payload: json!({ "context_tokens": 900, "context_window": 258400 }),
+        },
         HarnessEvent::TurnFinished {
             turn_id: turn.clone(),
             status: TurnStatus::Completed,
@@ -493,6 +507,8 @@ fn streams_text_reasoning_commands_file_changes_and_usage() {
                 reasoning_tokens: Some(0),
                 total_tokens: Some(600),
                 cost_usd: None,
+                context_tokens: Some(900),
+                context_window: Some(258400),
             }),
         },
         HarnessEvent::SessionStateChanged {

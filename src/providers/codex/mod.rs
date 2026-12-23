@@ -16,8 +16,8 @@ use crate::contract::{
 use crate::error::HarnessError;
 use crate::provider::{EventReceiver, HarnessProvider, HarnessSession};
 use crate::providers::codex::protocol::{
-    CodexTranslator, ConfigSources, PLAN_MODE, build_mcp_config, build_session_config,
-    history_events, parse_model_list, parse_skills, thread_title, unix_to_rfc3339,
+    ConfigSources, PLAN_MODE, build_mcp_config, build_session_config, history_events,
+    parse_model_list, parse_skills, thread_title, unix_to_rfc3339,
 };
 use crate::providers::codex::session::{CodexSession, Connection, RPC_TIMEOUT, SessionParts};
 use crate::providers::pi::resolve_binary_in_path;
@@ -310,7 +310,6 @@ impl HarnessProvider for CodexProvider {
             .and_then(Value::as_str)
             .ok_or_else(|| HarnessError::Protocol(format!("{method} returned no thread id")))?
             .to_owned();
-        conn.attach_thread(CodexTranslator::new(thread_id.clone()))?;
 
         let catalog = parse_model_list(&models);
         let config = build_session_config(ConfigSources {
@@ -326,7 +325,7 @@ impl HarnessProvider for CodexProvider {
             config,
             skills,
             requested_profile: spec.mode.clone().filter(|m| m != PLAN_MODE),
-        });
+        })?;
         Ok((Box::new(session), EventReceiver::new(rx)))
     }
 }

@@ -25,11 +25,20 @@ use crate::providers::codex::protocol::{
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_GRACE: Duration = Duration::from_secs(3);
+const USAGE_UPDATED: &str = "thread/tokenUsage/updated";
 
 type Stdin = Arc<Mutex<Option<BufWriter<ChildStdin>>>>;
 type PendingRpc = Arc<Mutex<HashMap<u64, mpsc::SyncSender<Result<Value, Value>>>>>;
 type PendingRequests = Arc<Mutex<HashMap<InteractionId, PendingServerRequest>>>;
-type Translator = Arc<Mutex<Option<CodexTranslator>>>;
+type Translator = Arc<Mutex<ThreadSlot>>;
+
+#[derive(Default)]
+struct ThreadSlot {
+    translator: Option<CodexTranslator>,
+    /// `thread/resume` reports the thread's token usage around its response, before the
+    /// translator exists; kept so the resumed session still learns its context occupancy.
+    early_usage: Option<Value>,
+}
 
 /// A JSON-RPC connection to one `codex app-server` process.
 pub struct Connection {
@@ -60,7 +69,7 @@ impl Connection {
         let stdin: Stdin = Arc::new(Mutex::new(Some(BufWriter::new(stdin))));
         let pending_rpc: PendingRpc = Arc::new(Mutex::new(HashMap::new()));
         let pending_requests: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
-        let translator: Translator = Arc::new(Mutex::new(None));
+        let translator: Translator = Arc::new(Mutex::new(ThreadSlot::default()));
         let closed = Arc::new(AtomicBool::new(false));
         let reader_handle = spawn_reader(
             stdout,
@@ -159,8 +168,13 @@ impl Connection {
         write_json_line(&self.stdin, frame)
     }
 
-    pub fn attach_thread(&self, translator: CodexTranslator) -> Result<(), HarnessError> {
-        *lock(&self.translator)? = Some(translator);
+    /// Attaches the thread's translator and replays token usage that arrived before it.
+    pub fn attach_thread(&self, mut translator: CodexTranslator) -> Result<(), HarnessError> {
+        let mut slot = lock(&self.translator)?;
+        if let Some(params) = slot.early_usage.take() {
+            self.emit(translator.translate(USAGE_UPDATED, &params));
+        }
+        slot.translator = Some(translator);
         Ok(())
     }
 
@@ -170,6 +184,7 @@ impl Connection {
     ) -> Result<R, HarnessError> {
         let mut guard = lock(&self.translator)?;
         let tr = guard
+            .translator
             .as_mut()
             .ok_or_else(|| HarnessError::Protocol("codex thread not attached".into()))?;
         Ok(f(tr))
@@ -252,7 +267,7 @@ pub struct SessionParts {
 }
 
 impl CodexSession {
-    pub fn new(parts: SessionParts) -> Self {
+    pub fn new(parts: SessionParts) -> Result<Self, HarnessError> {
         let mode = parts.config.mode.clone();
         let settings = TurnSettings {
             model: parts.config.model.clone(),
@@ -281,7 +296,11 @@ impl CodexSession {
                 state: SessionState::Idle,
             },
         ]);
+        // After `SessionReady`, so a replayed context update reaches clients that know the session.
         session
+            .conn
+            .attach_thread(CodexTranslator::new(session.thread_id.clone()))?;
+        Ok(session)
     }
 
     fn turn_start_params(&self, input: Vec<Value>) -> Result<Value, HarnessError> {
@@ -534,10 +553,15 @@ impl Reader {
                     return self.on_request_resolved(&params);
                 }
                 let events = match self.translator.lock() {
-                    Ok(mut guard) => guard
-                        .as_mut()
-                        .map(|tr| tr.translate(&method, &params))
-                        .unwrap_or_default(),
+                    Ok(mut slot) => match slot.translator.as_mut() {
+                        Some(tr) => tr.translate(&method, &params),
+                        None => {
+                            if method == USAGE_UPDATED {
+                                slot.early_usage = Some(params);
+                            }
+                            Vec::new()
+                        }
+                    },
                     Err(_) => Vec::new(),
                 };
                 self.send(events)
@@ -554,6 +578,7 @@ impl Reader {
                 self.translator
                     .lock()
                     .ok()?
+                    .translator
                     .as_ref()?
                     .item_detail(item)
                     .cloned()
@@ -623,6 +648,7 @@ fn spawn_reader(stdout: ChildStdout, reader: Reader) -> JoinHandle<()> {
         }
         let mut events = match reader.translator.lock() {
             Ok(mut guard) => guard
+                .translator
                 .as_mut()
                 .map(|tr| tr.abort_turn("codex app-server exited unexpectedly"))
                 .unwrap_or_default(),

@@ -329,7 +329,9 @@ fn parse_transcript_usage(entry: &Value) -> Option<Usage> {
         cache_write_tokens: None,
         reasoning_tokens: None,
         total_tokens: total,
-        cost_usd: None,
+        // Each step's prompt is the whole conversation so far, so its total is the occupancy.
+        context_tokens: total,
+        ..Default::default()
     })
 }
 
@@ -350,6 +352,32 @@ fn merge_usage(prev: Option<Usage>, next: Usage) -> Usage {
         cache_write_tokens: add(p.cache_write_tokens, next.cache_write_tokens),
         reasoning_tokens: add(p.reasoning_tokens, next.reasoning_tokens),
         total_tokens: add(p.total_tokens, next.total_tokens),
-        cost_usd: None,
+        context_tokens: next.context_tokens.or(p.context_tokens),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_turns_report_the_last_steps_context_occupancy() {
+        let jsonl = r#"
+{"type":"USER_INPUT","content":"<USER_REQUEST>hi</USER_REQUEST>"}
+{"type":"PLANNER_RESPONSE","model":"gemini","input_tokens":100,"cache_read_tokens":900,"output_tokens":10,"tool_calls":[]}
+{"type":"PLANNER_RESPONSE","model":"gemini","input_tokens":30,"cache_read_tokens":1000,"output_tokens":5,"content":"done"}
+"#;
+        let events = parse_antigravity_transcript_jsonl(&SessionId::new("s"), jsonl).unwrap();
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                HarnessEvent::TurnFinished { usage, .. } => usage.clone(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(usage.total_tokens, Some(2045));
+        assert_eq!(usage.context_tokens, Some(1035));
+        assert_eq!(usage.context_window, None);
     }
 }

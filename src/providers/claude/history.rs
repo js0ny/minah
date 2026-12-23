@@ -294,11 +294,21 @@ impl HistoryBuilder {
                 output: None,
             });
         }
+        // Every message's total is its whole prompt plus reply, so the last one is what the
+        // context window held when the turn ended.
+        let context_tokens = self
+            .usage_by_message
+            .last()
+            .and_then(|(_, u)| u.total_tokens);
         let usage = self
             .usage_by_message
             .drain(..)
             .map(|(_, u)| u)
-            .reduce(sum_usage);
+            .reduce(sum_usage)
+            .map(|u| Usage {
+                context_tokens,
+                ..u
+            });
         self.events.push(HarnessEvent::TurnFinished {
             turn_id,
             status: TurnStatus::Completed,
@@ -582,7 +592,7 @@ fn parse_message_usage(usage: &Value) -> Option<Usage> {
         cache_write_tokens: parts[3],
         reasoning_tokens: None,
         total_tokens: Some(parts.iter().flatten().sum()),
-        cost_usd: None,
+        ..Default::default()
     })
 }
 
@@ -598,7 +608,7 @@ fn sum_usage(a: Usage, b: Usage) -> Usage {
         cache_write_tokens: add(a.cache_write_tokens, b.cache_write_tokens),
         reasoning_tokens: add(a.reasoning_tokens, b.reasoning_tokens),
         total_tokens: add(a.total_tokens, b.total_tokens),
-        cost_usd: None,
+        ..Default::default()
     }
 }
 
@@ -711,6 +721,7 @@ mod tests {
                 input_tokens: Some(5),
                 output_tokens: Some(12),
                 total_tokens: Some(17),
+                context_tokens: Some(10),
                 ..Default::default()
             }),
         }));

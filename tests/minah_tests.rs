@@ -34,6 +34,7 @@ fn contract_serde_round_trips() {
                     id: "gpt-6.3-astra".into(),
                     provider: Some("openai-codex".into()),
                     name: Some("GPT-6.3 Astra".into()),
+                    context_window: Some(272000),
                 }],
                 available_modes: vec![ModeInfo {
                     id: "default".into(),
@@ -119,6 +120,8 @@ fn contract_serde_round_trips() {
                 reasoning_tokens: Some(5),
                 total_tokens: Some(157),
                 cost_usd: Some(0.012),
+                context_tokens: Some(1200),
+                context_window: Some(272000),
             }),
         },
     ];
@@ -542,5 +545,19 @@ fn acp_frame_translation_and_antigravity_transcript() {
     assert_eq!(
         parsed,
         parse_antigravity_transcript_jsonl(&sid, &tx_jsonl).unwrap()
+    );
+}
+
+#[test]
+fn context_usage_extension_omits_unknown_fields() {
+    assert_eq!(HarnessEvent::context_usage(None, None), None);
+    assert_eq!(
+        serde_json::to_value(HarnessEvent::context_usage(Some(1200), None).unwrap()).unwrap(),
+        json!({ "type": "extension", "namespace": "context_usage", "payload": { "context_tokens": 1200 } })
+    );
+    assert_eq!(
+        serde_json::to_value(Usage::default()).unwrap(),
+        json!({}),
+        "absent context fields stay off the wire"
     );
 }

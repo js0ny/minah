@@ -85,6 +85,7 @@ pub fn parse_initialize(
                 id: id.to_owned(),
                 provider: None,
                 name: model_display_name(model),
+                context_window: model.get("contextWindow").and_then(Value::as_u64),
             });
         }
     }
@@ -555,7 +556,46 @@ pub fn parse_result_usage(result: &Value) -> Option<Usage> {
             .and_then(Value::as_u64),
         total_tokens: total,
         cost_usd: result.get("total_cost_usd").and_then(Value::as_f64),
+        ..Default::default()
     })
+}
+
+/// Tokens one model call occupied in the context window: its whole prompt plus its reply.
+pub fn message_context_tokens(usage: &Value) -> Option<u64> {
+    let parts: Vec<u64> = [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .filter_map(|key| usage.get(key).and_then(Value::as_u64))
+    .collect();
+    (!parts.is_empty()).then(|| parts.iter().sum())
+}
+
+/// `modelUsage` can list helper models (e.g. a subagent's) beside the session model; prefer the
+/// session model's entry, else the one that consumed the most input.
+fn result_context_window(result: &Value, model: Option<&str>) -> Option<u64> {
+    let entries = result.get("modelUsage")?.as_object()?;
+    let window = |entry: &Value| entry.get("contextWindow").and_then(Value::as_u64);
+    if let Some(entry) = model.and_then(|m| entries.get(m)) {
+        return window(entry);
+    }
+    entries
+        .values()
+        .filter(|entry| window(entry).is_some())
+        .max_by_key(|entry| {
+            [
+                "inputTokens",
+                "cacheReadInputTokens",
+                "cacheCreationInputTokens",
+            ]
+            .iter()
+            .filter_map(|key| entry.get(key).and_then(Value::as_u64))
+            .sum::<u64>()
+        })
+        .and_then(window)
 }
 
 enum StreamBlock {
@@ -584,6 +624,9 @@ pub struct ClaudeTranslator {
     started_tools: HashSet<String>,
     open_tools: Vec<String>,
     interrupt_requested: bool,
+    /// Occupancy after the turn's latest top-level model call; `result.usage` instead sums
+    /// every call of the turn, so it overcounts once tools run.
+    context_tokens: Option<u64>,
     config: SessionConfig,
     commands: Vec<CommandDescriptor>,
 }
@@ -599,6 +642,7 @@ impl ClaudeTranslator {
             started_tools: HashSet::new(),
             open_tools: Vec::new(),
             interrupt_requested: false,
+            context_tokens: None,
             config,
             commands: Vec::new(),
         }
@@ -627,6 +671,7 @@ impl ClaudeTranslator {
         self.current_message.clear();
         self.open_tools.clear();
         self.interrupt_requested = false;
+        self.context_tokens = None;
     }
 
     pub fn mark_interrupt_requested(&mut self) {
@@ -705,6 +750,12 @@ impl ClaudeTranslator {
                 {
                     self.streamed_messages.insert(id.to_owned());
                     self.current_message.insert(parent, id.to_owned());
+                }
+            }
+            // Carries the final output count; the `assistant` frame's is only partial.
+            Some("message_delta") if parent.is_none() => {
+                if let Some(tokens) = event.get("usage").and_then(message_context_tokens) {
+                    self.context_tokens = Some(tokens);
                 }
             }
             Some("content_block_start") => {
@@ -898,6 +949,12 @@ impl ClaudeTranslator {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let streamed = self.streamed_messages.contains(&message_id);
+        // Subagents run in their own context window.
+        if parent.is_none()
+            && let Some(tokens) = message.get("usage").and_then(message_context_tokens)
+        {
+            self.context_tokens = Some(tokens);
+        }
         let Some(content) = message.get("content").and_then(Value::as_array) else {
             return;
         };
@@ -1031,10 +1088,14 @@ impl ClaudeTranslator {
                 message: result_error_message(frame),
             });
         }
+        let mut usage = parse_result_usage(frame).unwrap_or_default();
+        usage.context_tokens = self.context_tokens.take();
+        usage.context_window = result_context_window(frame, self.config.model.as_deref());
+        let usage = (usage != Usage::default()).then_some(usage);
         out.push(HarnessEvent::TurnFinished {
             turn_id,
             status,
-            usage: parse_result_usage(frame),
+            usage,
         });
         out.push(HarnessEvent::SessionStateChanged {
             state: SessionState::Idle,
@@ -1281,7 +1342,8 @@ mod tests {
                     "delta": { "type": "input_json_delta", "partial_json": "path\": \"a.png\"}" } })),
                 // The complete frame arrives before content_block_stop and must not duplicate the call.
                 json!({ "type": "assistant", "parent_tool_use_id": null, "message": { "id": "msg_1",
-                    "content": [{ "type": "tool_use", "id": "toolu_1", "name": "Read", "input": { "file_path": "a.png" } }] } }),
+                    "content": [{ "type": "tool_use", "id": "toolu_1", "name": "Read", "input": { "file_path": "a.png" } }],
+                    "usage": { "input_tokens": 2, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 10, "output_tokens": 3 } } }),
                 stream(json!({ "type": "content_block_stop", "index": 0 })),
                 json!({ "type": "user", "parent_tool_use_id": null, "message": { "role": "user",
                     "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": [image] }] } }),
@@ -1302,12 +1364,19 @@ mod tests {
                     "delta": { "type": "text_delta", "text": "It is " } })),
                 stream(json!({ "type": "content_block_delta", "index": 2,
                     "delta": { "type": "text_delta", "text": "red." } })),
+                // The complete frame's output count is partial; message_delta carries the final one.
                 json!({ "type": "assistant", "parent_tool_use_id": null, "message": { "id": "msg_2",
-                    "content": [{ "type": "text", "text": "It is red." }] } }),
+                    "content": [{ "type": "text", "text": "It is red." }],
+                    "usage": { "input_tokens": 2, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 10, "output_tokens": 1 } } }),
                 stream(json!({ "type": "content_block_stop", "index": 2 })),
+                stream(json!({ "type": "message_delta",
+                    "usage": { "input_tokens": 2, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 10, "output_tokens": 7 } })),
                 json!({ "type": "result", "subtype": "success", "is_error": false, "total_cost_usd": 0.5,
                     "usage": { "input_tokens": 4, "output_tokens": 10, "cache_read_input_tokens": 100,
-                               "cache_creation_input_tokens": 20, "output_tokens_details": { "thinking_tokens": 3 } } }),
+                               "cache_creation_input_tokens": 20, "output_tokens_details": { "thinking_tokens": 3 } },
+                    "modelUsage": {
+                        "claude-haiku-5-5": { "inputTokens": 1, "contextWindow": 1000000 },
+                        "claude-opus-5-5": { "inputTokens": 3, "cacheReadInputTokens": 100, "contextWindow": 200000 } } }),
             ],
         );
 
@@ -1397,6 +1466,8 @@ mod tests {
                     reasoning_tokens: Some(3),
                     total_tokens: Some(134),
                     cost_usd: Some(0.5),
+                    context_tokens: Some(69),
+                    context_window: Some(200000),
                 }),
             },
             HarnessEvent::SessionStateChanged {
@@ -1405,6 +1476,38 @@ mod tests {
         ];
         assert_eq!(events, expected);
         assert!(tr.current_turn_id().is_none());
+    }
+
+    #[test]
+    fn context_usage_ignores_subagents_and_prefers_the_session_models_window() {
+        let config = SessionConfig {
+            model: Some("claude-haiku-5-5".into()),
+            ..Default::default()
+        };
+        let mut tr = ClaudeTranslator::new(config);
+        tr.begin_turn(TurnId::new("t1"));
+        let events = translate_all(
+            &mut tr,
+            &[
+                json!({ "type": "assistant", "parent_tool_use_id": null, "message": { "id": "msg_1",
+                    "content": [], "usage": { "input_tokens": 40, "output_tokens": 2 } } }),
+                json!({ "type": "assistant", "parent_tool_use_id": "toolu_task", "message": { "id": "msg_sub",
+                    "content": [], "usage": { "input_tokens": 9000, "output_tokens": 9 } } }),
+                json!({ "type": "result", "subtype": "success", "is_error": false,
+                    "modelUsage": {
+                        "claude-haiku-5-5": { "inputTokens": 1, "contextWindow": 1000000 },
+                        "claude-opus-5-5": { "inputTokens": 9000, "contextWindow": 200000 } } }),
+            ],
+        );
+        assert!(events.contains(&HarnessEvent::TurnFinished {
+            turn_id: TurnId::new("t1"),
+            status: TurnStatus::Completed,
+            usage: Some(Usage {
+                context_tokens: Some(42),
+                context_window: Some(1000000),
+                ..Default::default()
+            }),
+        }));
     }
 
     #[test]

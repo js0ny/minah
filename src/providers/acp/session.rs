@@ -150,9 +150,13 @@ impl AcpSession {
             session_id = resume_id.clone();
         }
         session.session_id = session_id.clone();
-        if let Ok(mut tr) = session.translator.lock() {
-            tr.update_config_snapshot(config.clone());
-        }
+        let context_usage = match session.translator.lock() {
+            Ok(mut tr) => {
+                tr.update_config_snapshot(config.clone());
+                tr.context_usage_event()
+            }
+            Err(_) => None,
+        };
 
         let _ = session.events_tx.send(HarnessEvent::SessionReady {
             session_id,
@@ -162,6 +166,9 @@ impl AcpSession {
         let _ = session.events_tx.send(HarnessEvent::SessionStateChanged {
             state: SessionState::Idle,
         });
+        if let Some(event) = context_usage {
+            let _ = session.events_tx.send(event);
+        }
 
         let patch = SessionConfigPatch {
             model: spec
@@ -327,10 +334,9 @@ impl HarnessSession for AcpSession {
 
     fn respond_interaction(&self, resp: InteractionResponse) -> Result<(), HarnessError> {
         let pending = {
-            let mut map = self
-                .pending_interactions
-                .lock()
-                .map_err(|_| HarnessError::Protocol("pending interactions mutex poisoned".into()))?;
+            let mut map = self.pending_interactions.lock().map_err(|_| {
+                HarnessError::Protocol("pending interactions mutex poisoned".into())
+            })?;
             map.remove(&resp.id)
         };
 
@@ -616,6 +622,15 @@ fn spawn_reader(stdout: ChildStdout, state: ReaderState) -> JoinHandle<()> {
                 if suppressing_history_replay.load(Ordering::Acquire)
                     && is_history_replay_notification(method, &params)
                 {
+                    // Load may report the resumed context's size before `SessionReady`; keep
+                    // it so it is announced right after.
+                    if let Some(update) = params.get("update")
+                        && update.get("sessionUpdate").and_then(Value::as_str)
+                            == Some("usage_update")
+                        && let Ok(mut tr) = translator.lock()
+                    {
+                        tr.observe_usage_update(update);
+                    }
                     continue;
                 }
                 let events = if let Ok(mut tr) = translator.lock() {
@@ -727,7 +742,10 @@ mod tests {
         let tool_replay = json!({
             "update": { "sessionUpdate": "tool_call", "toolCallId": "call_1" }
         });
-        assert!(is_history_replay_notification("session/update", &tool_replay));
+        assert!(is_history_replay_notification(
+            "session/update",
+            &tool_replay
+        ));
 
         let commands = json!({
             "update": { "sessionUpdate": "available_commands_update", "availableCommands": [] }

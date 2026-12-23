@@ -17,6 +17,8 @@ pub struct AcpTranslator {
     active_reasoning_item: Option<ItemId>,
     open_tools: HashSet<String>,
     config: SessionConfig,
+    context_tokens: Option<u64>,
+    context_window: Option<u64>,
 }
 
 impl AcpTranslator {
@@ -27,6 +29,8 @@ impl AcpTranslator {
             active_reasoning_item: None,
             open_tools: HashSet::new(),
             config: initial_config,
+            context_tokens: None,
+            context_window: None,
         }
     }
 
@@ -49,6 +53,22 @@ impl AcpTranslator {
         self.config = config;
     }
 
+    /// Records a `usage_update` (`used` tokens in a `size`-token window) and returns the
+    /// matching `context_usage` event.
+    pub fn observe_usage_update(&mut self, update: &Value) -> Option<HarnessEvent> {
+        if let Some(used) = update.get("used").and_then(Value::as_u64) {
+            self.context_tokens = Some(used);
+        }
+        if let Some(size) = update.get("size").and_then(Value::as_u64) {
+            self.context_window = Some(size);
+        }
+        self.context_usage_event()
+    }
+
+    pub fn context_usage_event(&self) -> Option<HarnessEvent> {
+        HarnessEvent::context_usage(self.context_tokens, self.context_window)
+    }
+
     pub fn finish_turn(
         &mut self,
         turn_id: TurnId,
@@ -66,7 +86,10 @@ impl AcpTranslator {
                     Some("error" | "refusal") => TurnStatus::Failed,
                     _ => TurnStatus::Completed,
                 };
-                let usage = extract_acp_usage(result);
+                let mut usage = extract_acp_usage(result).unwrap_or_default();
+                usage.context_tokens = self.context_tokens;
+                usage.context_window = self.context_window;
+                let usage = (usage != Usage::default()).then_some(usage);
                 out.push(HarnessEvent::TurnFinished {
                     turn_id,
                     status,
@@ -280,6 +303,7 @@ impl AcpTranslator {
                     payload: update.clone(),
                 });
             }
+            "usage_update" => out.extend(self.observe_usage_update(update)),
             _ => {
                 out.push(HarnessEvent::Extension {
                     namespace: "acp.update".into(),
@@ -703,6 +727,7 @@ pub fn parse_acp_session_response(
                         id,
                         provider: None,
                         name: m.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
+                        context_window: None,
                     })
                 })
                 .collect();
@@ -826,14 +851,17 @@ fn extract_acp_usage(result: &Value) -> Option<Usage> {
             .and_then(Value::as_u64),
         cache_read_tokens: obj
             .get("cacheReadTokens")
+            .or_else(|| obj.get("cachedReadTokens"))
             .or_else(|| obj.get("cache_read_tokens"))
             .and_then(Value::as_u64),
         cache_write_tokens: obj
             .get("cacheWriteTokens")
+            .or_else(|| obj.get("cachedWriteTokens"))
             .or_else(|| obj.get("cache_write_tokens"))
             .and_then(Value::as_u64),
         reasoning_tokens: obj
             .get("reasoningTokens")
+            .or_else(|| obj.get("thoughtTokens"))
             .or_else(|| obj.get("reasoning_tokens"))
             .and_then(Value::as_u64),
         total_tokens: obj
@@ -844,6 +872,7 @@ fn extract_acp_usage(result: &Value) -> Option<Usage> {
             .get("costUsd")
             .or_else(|| obj.get("cost_usd"))
             .and_then(Value::as_f64),
+        ..Default::default()
     })
 }
 
@@ -915,6 +944,46 @@ mod tests {
                 "id": "2",
                 "result": { "action": "cancel" }
             })
+        );
+    }
+
+    #[test]
+    fn usage_updates_become_context_usage_and_reach_the_turn_result() {
+        let mut tr = AcpTranslator::new(SessionConfig::default());
+        let update = |used: u64| {
+            json!({ "sessionId": "s1", "update": {
+                "sessionUpdate": "usage_update", "used": used, "size": 1048576 } })
+        };
+        assert_eq!(
+            tr.translate_notification("session/update", &update(13579)),
+            vec![HarnessEvent::Extension {
+                namespace: "context_usage".into(),
+                payload: json!({ "context_tokens": 13579, "context_window": 1048576 }),
+            }]
+        );
+
+        let turn = TurnId::new("t1");
+        tr.begin_turn(turn.clone());
+        let result = json!({ "stopReason": "end_turn", "usage": {
+            "inputTokens": 13556, "outputTokens": 23, "cachedReadTokens": 5,
+            "cachedWriteTokens": 0, "thoughtTokens": 21, "totalTokens": 13579 } });
+        assert_eq!(
+            tr.finish_turn(turn.clone(), Ok(&result)),
+            vec![HarnessEvent::TurnFinished {
+                turn_id: turn,
+                status: TurnStatus::Completed,
+                usage: Some(Usage {
+                    input_tokens: Some(13556),
+                    output_tokens: Some(23),
+                    cache_read_tokens: Some(5),
+                    cache_write_tokens: Some(0),
+                    reasoning_tokens: Some(21),
+                    total_tokens: Some(13579),
+                    cost_usd: None,
+                    context_tokens: Some(13579),
+                    context_window: Some(1048576),
+                }),
+            }]
         );
     }
 }

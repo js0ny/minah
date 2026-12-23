@@ -180,13 +180,15 @@ pub struct SessionFilter {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,6 +271,35 @@ pub struct Usage {
     pub total_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Context window occupancy after the turn, not the cumulative spend
+    /// across its model calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+pub const CONTEXT_USAGE_NAMESPACE: &str = "context_usage";
+
+impl HarnessEvent {
+    /// Standalone context-window update outside `TurnFinished`; `None` when
+    /// neither figure is known. Unknown fields are omitted from the payload.
+    pub fn context_usage(
+        context_tokens: Option<u64>,
+        context_window: Option<u64>,
+    ) -> Option<HarnessEvent> {
+        let mut payload = serde_json::Map::new();
+        if let Some(tokens) = context_tokens {
+            payload.insert("context_tokens".into(), tokens.into());
+        }
+        if let Some(window) = context_window {
+            payload.insert("context_window".into(), window.into());
+        }
+        (!payload.is_empty()).then(|| HarnessEvent::Extension {
+            namespace: CONTEXT_USAGE_NAMESPACE.into(),
+            payload: serde_json::Value::Object(payload),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

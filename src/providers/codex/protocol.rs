@@ -147,6 +147,8 @@ pub fn parse_model_list(pages: &[Value]) -> ModelCatalog {
                 .get("displayName")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            // `model/list` has no window; Codex reports it per thread in token usage.
+            context_window: None,
         });
     }
     catalog
@@ -451,7 +453,7 @@ impl TokenTotals {
             cache_write_tokens: Some(self.cache_write),
             reasoning_tokens: Some(self.reasoning),
             total_tokens: Some(self.total),
-            cost_usd: None,
+            ..Default::default()
         }
     }
 }
@@ -489,6 +491,8 @@ pub struct CodexTranslator {
     child_threads: HashMap<String, ItemId>,
     totals: TokenTotals,
     turn_base: TokenTotals,
+    context_tokens: Option<u64>,
+    context_window: Option<u64>,
 }
 
 impl CodexTranslator {
@@ -502,6 +506,8 @@ impl CodexTranslator {
             child_threads: HashMap::new(),
             totals: TokenTotals::default(),
             turn_base: TokenTotals::default(),
+            context_tokens: None,
+            context_window: None,
         }
     }
 
@@ -620,9 +626,23 @@ impl CodexTranslator {
                 }
             }
             "thread/tokenUsage/updated" => {
-                if let Some(total) = params.pointer("/tokenUsage/total") {
+                let Some(usage) = params.get("tokenUsage") else {
+                    return out;
+                };
+                if let Some(total) = usage.get("total") {
                     self.totals = TokenTotals::from_breakdown(total);
                 }
+                // `last` is the latest model call, whose prompt is the whole context so far.
+                if let Some(last) = usage.get("last") {
+                    self.context_tokens = Some(TokenTotals::from_breakdown(last).total);
+                }
+                if let Some(window) = usage.get("modelContextWindow").and_then(Value::as_u64) {
+                    self.context_window = Some(window);
+                }
+                out.extend(HarnessEvent::context_usage(
+                    self.context_tokens,
+                    self.context_window,
+                ));
             }
             "turn/plan/updated" => out.push(HarnessEvent::Extension {
                 namespace: "codex.plan".into(),
@@ -719,11 +739,18 @@ impl CodexTranslator {
             TurnStatus::Failed => ItemStatus::Failed,
         };
         self.finish_open_items(&turn_id, item_status, out);
-        let usage = self.totals.since(self.turn_base);
+        let spent = self.totals.since(self.turn_base);
+        let mut usage = if spent == TokenTotals::default() {
+            Usage::default()
+        } else {
+            spent.into_usage()
+        };
+        usage.context_tokens = self.context_tokens;
+        usage.context_window = self.context_window;
         out.push(HarnessEvent::TurnFinished {
             turn_id,
             status,
-            usage: (usage != TokenTotals::default()).then(|| usage.into_usage()),
+            usage: (usage != Usage::default()).then_some(usage),
         });
         out.push(HarnessEvent::SessionStateChanged {
             state: SessionState::Idle,

@@ -555,14 +555,23 @@ pub fn parse_pi_usage(value: &Value) -> Option<Usage> {
         .get("cost")
         .and_then(|c| c.get("total"))
         .and_then(Value::as_f64);
+    let field = |key: &str| obj.get(key).and_then(Value::as_u64);
+    let parts: Vec<u64> = ["input", "output", "cacheRead", "cacheWrite"]
+        .into_iter()
+        .filter_map(field)
+        .collect();
+    let total = field("totalTokens");
     Some(Usage {
-        input_tokens: obj.get("input").and_then(Value::as_u64),
-        output_tokens: obj.get("output").and_then(Value::as_u64),
-        cache_read_tokens: obj.get("cacheRead").and_then(Value::as_u64),
-        cache_write_tokens: obj.get("cacheWrite").and_then(Value::as_u64),
-        reasoning_tokens: obj.get("reasoning").and_then(Value::as_u64),
-        total_tokens: obj.get("totalTokens").and_then(Value::as_u64),
+        input_tokens: field("input"),
+        output_tokens: field("output"),
+        cache_read_tokens: field("cacheRead"),
+        cache_write_tokens: field("cacheWrite"),
+        reasoning_tokens: field("reasoning"),
+        total_tokens: total,
         cost_usd,
+        // One assistant message's prompt plus reply: what the context held after it.
+        context_tokens: total.or_else(|| (!parts.is_empty()).then(|| parts.iter().sum())),
+        context_window: None,
     })
 }
 
@@ -590,6 +599,8 @@ fn accumulate_usage(prev: Option<Usage>, next: Usage) -> Usage {
         reasoning_tokens: add_u64(p.reasoning_tokens, next.reasoning_tokens),
         total_tokens: add_u64(p.total_tokens, next.total_tokens),
         cost_usd: add_f64(p.cost_usd, next.cost_usd),
+        context_tokens: next.context_tokens.or(p.context_tokens),
+        context_window: next.context_window.or(p.context_window),
     }
 }
 
@@ -764,4 +775,29 @@ fn first_line_snippet(text: &str, max_chars: usize) -> String {
 
 fn normalize_path_for_compare(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turns_sum_spend_but_report_the_last_messages_context_occupancy() {
+        let jsonl = r#"
+{"type":"session","id":"s1"}
+{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"hi"}}
+{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[],"stopReason":"toolUse","usage":{"input":100,"output":10,"cacheRead":0,"cacheWrite":0,"totalTokens":110}}}
+{"type":"message","id":"c","parentId":"b","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop","usage":{"input":20,"output":5,"cacheRead":100,"cacheWrite":10}}}
+"#;
+        let events = parse_session_jsonl_history(jsonl).unwrap();
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                HarnessEvent::TurnFinished { usage, .. } => usage.clone(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(usage.input_tokens, Some(120));
+        assert_eq!(usage.context_tokens, Some(135));
+    }
 }
