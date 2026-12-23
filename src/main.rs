@@ -53,7 +53,7 @@ enum Commands {
 
     /// Run a JSONL stdio bridge for a live provider session
     Stdio {
-        #[arg(long = "provider", help = "Provider id (e.g. pi, antigravity)")]
+        #[arg(long = "provider", help = "Provider id (e.g. pi, antigravity, claude)")]
         provider: String,
 
         #[arg(long = "cwd", help = "Working directory for the session")]
