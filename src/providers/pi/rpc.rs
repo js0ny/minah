@@ -14,11 +14,12 @@ use crate::contract::{
     CommandDescriptor, ContentBlock, HarnessEvent, InteractionAnswer, InteractionId,
     InteractionKind, InteractionOption, InteractionRequest, InteractionResponse, ItemDelta, ItemId,
     ItemKind, ItemStatus, MessageRole, ModelInfo, NoticeLevel, SessionConfig, SessionConfigPatch,
-    SessionId, SessionState, TurnId, TurnInput, TurnMode, Usage,
+    SessionId, SessionState, TurnId, TurnInput, TurnMode, TurnStatus, Usage,
 };
 use crate::error::HarnessError;
 use crate::provider::HarnessSession;
 use crate::providers::pi::history::{parse_pi_usage, stop_reason_to_turn_status};
+use crate::providers::process::{EventSink, terminate_process_group};
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -62,6 +63,39 @@ impl PiRpcTranslator {
 
     pub fn set_pending_turn_id(&mut self, turn_id: TurnId) {
         self.pending_turn_id = Some(turn_id);
+    }
+
+    /// Takes back a pending turn pi never accepted.
+    fn clear_pending_turn(&mut self, turn_id: &TurnId) {
+        if self.pending_turn_id.as_ref() == Some(turn_id) {
+            self.pending_turn_id = None;
+        }
+    }
+
+    /// Fails the running turn, or one pi was given but had not started.
+    pub fn abort_turn(&mut self, message: &str) -> Vec<HarnessEvent> {
+        let mut out = Vec::new();
+        let pending = self.pending_turn_id.take();
+        let Some(turn_id) = self.active_turn_id.take().or(pending) else {
+            return out;
+        };
+        self.flush_open_items(&turn_id, &mut out);
+        for event in &mut out {
+            if let HarnessEvent::ItemFinished { status, .. } = event {
+                *status = ItemStatus::Failed;
+            }
+        }
+        out.push(HarnessEvent::Notice {
+            level: NoticeLevel::Error,
+            message: message.to_owned(),
+        });
+        out.push(HarnessEvent::TurnFinished {
+            turn_id,
+            status: TurnStatus::Failed,
+            usage: self.take_usage(),
+        });
+        self.last_stop_reason = None;
+        out
     }
 
     pub fn update_config_snapshot(&mut self, config: SessionConfig) {
@@ -826,9 +860,9 @@ pub struct PiSession {
     child: Mutex<Option<Child>>,
     pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<Value>>>>,
     translator: Arc<Mutex<PiRpcTranslator>>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    events_tx: EventSink,
     req_seq: AtomicU64,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -849,11 +883,14 @@ impl PiSession {
         let pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let translator = Arc::new(Mutex::new(PiRpcTranslator::new(SessionConfig::default())));
+        let closed = Arc::new(AtomicBool::new(false));
+        let events_tx = EventSink::new(events_tx);
 
         let reader_handle = spawn_reader(
             stdout,
             Arc::clone(&pending),
             Arc::clone(&translator),
+            Arc::clone(&closed),
             events_tx.clone(),
         );
 
@@ -865,7 +902,7 @@ impl PiSession {
             translator,
             events_tx,
             req_seq: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
+            closed,
             reader_handle: Mutex::new(Some(reader_handle)),
         };
 
@@ -991,23 +1028,10 @@ impl PiSession {
         }
         (None, model_spec.to_owned())
     }
-}
 
-impl HarnessSession for PiSession {
-    fn session_id(&self) -> &SessionId {
-        &self.session_id
-    }
-
-    fn send_turn(&self, input: TurnInput) -> Result<TurnId, HarnessError> {
-        let turn_id = TurnId::new(Uuid::new_v4().to_string());
-        if input.mode == TurnMode::Normal
-            && let Ok(mut tr) = self.translator.lock()
-        {
-            tr.set_pending_turn_id(turn_id.clone());
-        }
-
+    fn send_turn_command(&self, input: &TurnInput) -> Result<(), HarnessError> {
         let req_id = self.next_req_id();
-        let frame = build_pi_turn_command(&req_id, &input)?;
+        let frame = build_pi_turn_command(&req_id, input)?;
         let cmd_name = frame
             .get("type")
             .and_then(Value::as_str)
@@ -1053,7 +1077,29 @@ impl HarnessSession for PiSession {
             return Err(HarnessError::Protocol(format!("{cmd_name}: {msg}")));
         }
 
-        Ok(turn_id)
+        Ok(())
+    }
+}
+
+impl HarnessSession for PiSession {
+    fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    fn send_turn(&self, input: TurnInput) -> Result<TurnId, HarnessError> {
+        let turn_id = TurnId::new(Uuid::new_v4().to_string());
+        if input.mode == TurnMode::Normal
+            && let Ok(mut tr) = self.translator.lock()
+        {
+            tr.set_pending_turn_id(turn_id.clone());
+        }
+        let sent = self.send_turn_command(&input);
+        if sent.is_err()
+            && let Ok(mut tr) = self.translator.lock()
+        {
+            tr.clear_pending_turn(&turn_id);
+        }
+        sent.map(|()| turn_id)
     }
 
     fn interrupt(&self) -> Result<(), HarnessError> {
@@ -1146,14 +1192,14 @@ impl HarnessSession for PiSession {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        if let Ok(mut stdin_guard) = self.stdin.lock() {
-            let _ = stdin_guard.take();
-        }
+        // Before stdin: a write blocked on a pi that stopped reading holds that lock.
         if let Ok(mut child_guard) = self.child.lock()
             && let Some(mut child) = child_guard.take()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_process_group(&mut child);
+        }
+        if let Ok(mut stdin_guard) = self.stdin.lock() {
+            let _ = stdin_guard.take();
         }
         if let Ok(mut handle_guard) = self.reader_handle.lock()
             && let Some(handle) = handle_guard.take()
@@ -1177,7 +1223,8 @@ fn spawn_reader(
     stdout: ChildStdout,
     pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<Value>>>>,
     translator: Arc<Mutex<PiRpcTranslator>>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    closed: Arc<AtomicBool>,
+    events_tx: EventSink,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let reader = BufReader::new(stdout);
@@ -1220,6 +1267,26 @@ fn spawn_reader(
             }
         }
 
+        if !closed.load(Ordering::Acquire) {
+            const CRASHED: &str = "pi process exited unexpectedly";
+            let mut events = match translator.lock() {
+                Ok(mut tr) => tr.abort_turn(CRASHED),
+                Err(_) => Vec::new(),
+            };
+            if events.is_empty() {
+                events.push(HarnessEvent::Notice {
+                    level: NoticeLevel::Error,
+                    message: CRASHED.into(),
+                });
+            }
+            events.push(HarnessEvent::SessionStateChanged {
+                state: SessionState::Error,
+            });
+            for event in events {
+                let _ = events_tx.send(event);
+            }
+            events_tx.close();
+        }
         if let Ok(mut map) = pending.lock() {
             map.clear();
         }

@@ -81,6 +81,11 @@ pub trait HarnessSession: Send + Sync {
     ) -> Result<serde_json::Value, HarnessError>;
 
     fn close(&self) -> Result<(), HarnessError>;
+
+    /// `close` without waiting for the provider to exit by itself, for one that is stuck.
+    fn terminate(&self) -> Result<(), HarnessError> {
+        self.close()
+    }
 }
 
 #[derive(Default)]

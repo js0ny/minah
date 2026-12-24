@@ -19,6 +19,7 @@ use crate::provider::{EventReceiver, HarnessProvider, HarnessSession};
 use crate::providers::claude::protocol::{DEFAULT_PERMISSION_MODE, build_mcp_config};
 use crate::providers::claude::session::ClaudeSession;
 use crate::providers::pi::resolve_binary_in_path;
+use crate::providers::process;
 
 #[derive(Debug, Clone)]
 pub struct ClaudeConfig {
@@ -223,19 +224,19 @@ impl HarnessProvider for ClaudeProvider {
             spec.cwd.display()
         );
 
-        let child = Command::new(&self.config.binary)
-            .args(&args)
+        let mut cmd = Command::new(&self.config.binary);
+        cmd.args(&args)
             .current_dir(&spec.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                HarnessError::Unavailable(format!(
-                    "failed to spawn {}: {e}",
-                    self.config.binary.display()
-                ))
-            })?;
+            .stderr(Stdio::null());
+        process::configure(&mut cmd, &spec);
+        let child = cmd.spawn().map_err(|e| {
+            HarnessError::Unavailable(format!(
+                "failed to spawn {}: {e}",
+                self.config.binary.display()
+            ))
+        })?;
 
         let (tx, rx) = mpsc::channel();
         let session = ClaudeSession::spawn(child, session_id, spec.mode.as_deref(), tx)?;
@@ -255,6 +256,8 @@ mod tests {
             mode: None,
             mcp_servers: Vec::new(),
             provider_opts: serde_json::Value::Null,
+            env: Default::default(),
+            env_remove: Vec::new(),
         }
     }
 

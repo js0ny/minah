@@ -4,7 +4,7 @@ use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -21,6 +21,7 @@ use crate::providers::claude::protocol::{
     build_user_message, control_error, control_request, control_success, parse_initialize,
     thinking_levels, translate_tool_request,
 };
+use crate::providers::process::{EventSink, shut_down};
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,7 +39,7 @@ pub struct ClaudeSession {
     pending_control: PendingControl,
     pending_tools: PendingTools,
     translator: Arc<Mutex<ClaudeTranslator>>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    events_tx: EventSink,
     req_seq: AtomicU64,
     closed: Arc<AtomicBool>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
@@ -65,6 +66,7 @@ impl ClaudeSession {
         let pending_tools: PendingTools = Arc::new(Mutex::new(HashMap::new()));
         let translator = Arc::new(Mutex::new(ClaudeTranslator::new(Default::default())));
         let closed = Arc::new(AtomicBool::new(false));
+        let events_tx = EventSink::new(events_tx);
 
         let reader_handle = spawn_reader(
             stdout,
@@ -307,25 +309,32 @@ impl HarnessSession for ClaudeSession {
     }
 
     fn close(&self) -> Result<(), HarnessError> {
+        self.close_within(EXIT_GRACE)
+    }
+
+    fn terminate(&self) -> Result<(), HarnessError> {
+        self.close_within(Duration::ZERO)
+    }
+}
+
+impl ClaudeSession {
+    fn close_within(&self, exit_grace: Duration) -> Result<(), HarnessError> {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        // EOF on stdin lets Claude flush its transcript and exit on its own.
-        if let Ok(mut stdin) = self.stdin.lock() {
-            stdin.take();
-        }
+        // EOF on stdin lets Claude flush its transcript and exit on its own. A held lock means a
+        // write is blocked on a Claude that stopped reading, which only killing it releases.
+        let exit_grace = match self.stdin.try_lock() {
+            Ok(mut stdin) => {
+                stdin.take();
+                exit_grace
+            }
+            Err(_) => Duration::ZERO,
+        };
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut child) = guard.take()
         {
-            let deadline = Instant::now() + EXIT_GRACE;
-            while Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) => thread::sleep(Duration::from_millis(50)),
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            shut_down(&mut child, exit_grace);
         }
         if let Ok(mut guard) = self.reader_handle.lock()
             && let Some(handle) = guard.take()
@@ -367,7 +376,7 @@ struct Reader {
     pending_tools: PendingTools,
     translator: Arc<Mutex<ClaudeTranslator>>,
     closed: Arc<AtomicBool>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    events_tx: EventSink,
 }
 
 impl Reader {
@@ -486,5 +495,6 @@ fn spawn_reader(stdout: ChildStdout, reader: Reader) -> JoinHandle<()> {
             state: SessionState::Error,
         });
         reader.send(events);
+        reader.events_tx.close();
     })
 }

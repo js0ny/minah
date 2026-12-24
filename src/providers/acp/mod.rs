@@ -20,6 +20,7 @@ use crate::error::HarnessError;
 use crate::provider::{EventReceiver, HarnessProvider, HarnessSession};
 use crate::providers::acp::session::AcpSession;
 use crate::providers::pi::resolve_binary_in_path;
+use crate::providers::process;
 
 pub type HistoryReaderFn =
     Box<dyn Fn(&SessionId) -> Result<Vec<HarnessEvent>, HarnessError> + Send + Sync>;
@@ -56,18 +57,18 @@ impl AcpProvider {
     }
 
     fn run_oneshot_rpc(&self, calls: &[(&str, Value)]) -> Result<Vec<Value>, HarnessError> {
-        let mut child = Command::new(&self.config.binary)
-            .args(&self.config.base_args)
+        let mut cmd = Command::new(&self.config.binary);
+        cmd.args(&self.config.base_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                HarnessError::Unavailable(format!(
-                    "failed to spawn {}: {e}",
-                    self.config.binary.display()
-                ))
-            })?;
+            .stderr(Stdio::null());
+        process::isolate(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| {
+            HarnessError::Unavailable(format!(
+                "failed to spawn {}: {e}",
+                self.config.binary.display()
+            ))
+        })?;
 
         let mut writer = BufWriter::new(
             child
@@ -103,8 +104,7 @@ impl AcpProvider {
                 line.clear();
                 let n = reader.read_line(&mut line)?;
                 if n == 0 {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    process::terminate_process_group(&mut child);
                     return Err(HarnessError::Closed);
                 }
                 let trimmed = line.trim();
@@ -121,8 +121,7 @@ impl AcpProvider {
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("json-rpc error");
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        process::terminate_process_group(&mut child);
                         if code == -32601 {
                             return Err(HarnessError::Unsupported(format!("{method}: {msg}")));
                         }
@@ -135,8 +134,7 @@ impl AcpProvider {
         }
 
         drop(writer);
-        let _ = child.kill();
-        let _ = child.wait();
+        process::terminate_process_group(&mut child);
         Ok(results)
     }
 }
@@ -328,19 +326,19 @@ impl HarnessProvider for AcpProvider {
             spec.cwd.display()
         );
 
-        let child = Command::new(&self.config.binary)
-            .args(&args)
+        let mut cmd = Command::new(&self.config.binary);
+        cmd.args(&args)
             .current_dir(&spec.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                HarnessError::Unavailable(format!(
-                    "failed to spawn {}: {e}",
-                    self.config.binary.display()
-                ))
-            })?;
+            .stderr(Stdio::null());
+        process::configure(&mut cmd, &spec);
+        let child = cmd.spawn().map_err(|e| {
+            HarnessError::Unavailable(format!(
+                "failed to spawn {}: {e}",
+                self.config.binary.display()
+            ))
+        })?;
 
         let (tx, rx) = mpsc::channel();
         let session = AcpSession::spawn(child, &spec, tx)?;

@@ -4,7 +4,7 @@ use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -21,6 +21,7 @@ use crate::providers::codex::protocol::{
     rpc_error, rpc_error_message, rpc_notification, rpc_request, rpc_result, thinking_levels,
     translate_server_request,
 };
+use crate::providers::process::{EventSink, shut_down};
 
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,7 +48,7 @@ pub struct Connection {
     pending_rpc: PendingRpc,
     pending_requests: PendingRequests,
     translator: Translator,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    events_tx: EventSink,
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
@@ -71,6 +72,7 @@ impl Connection {
         let pending_requests: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let translator: Translator = Arc::new(Mutex::new(ThreadSlot::default()));
         let closed = Arc::new(AtomicBool::new(false));
+        let events_tx = EventSink::new(events_tx);
         let reader_handle = spawn_reader(
             stdout,
             Reader {
@@ -196,26 +198,23 @@ impl Connection {
         }
     }
 
-    pub fn shutdown(&self) {
+    pub fn shutdown(&self, exit_grace: Duration) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        // EOF on stdin is the app-server's cue to exit.
-        if let Ok(mut stdin) = self.stdin.lock() {
-            stdin.take();
-        }
+        // EOF on stdin is the app-server's cue to exit. A held lock means a write is blocked on a
+        // server that stopped reading, which only killing it releases.
+        let exit_grace = match self.stdin.try_lock() {
+            Ok(mut stdin) => {
+                stdin.take();
+                exit_grace
+            }
+            Err(_) => Duration::ZERO,
+        };
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut child) = guard.take()
         {
-            let deadline = Instant::now() + EXIT_GRACE;
-            while Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) => thread::sleep(Duration::from_millis(50)),
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            shut_down(&mut child, exit_grace);
         }
         if let Ok(mut guard) = self.reader_handle.lock()
             && let Some(handle) = guard.take()
@@ -227,7 +226,7 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.shutdown();
+        self.shutdown(EXIT_GRACE);
     }
 }
 
@@ -489,10 +488,20 @@ impl HarnessSession for CodexSession {
     }
 
     fn close(&self) -> Result<(), HarnessError> {
+        self.close_within(EXIT_GRACE)
+    }
+
+    fn terminate(&self) -> Result<(), HarnessError> {
+        self.close_within(Duration::ZERO)
+    }
+}
+
+impl CodexSession {
+    fn close_within(&self, exit_grace: Duration) -> Result<(), HarnessError> {
         if self.conn.closed.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.conn.shutdown();
+        self.conn.shutdown(exit_grace);
         self.conn.emit(vec![HarnessEvent::SessionStateChanged {
             state: SessionState::Closed,
         }]);
@@ -526,7 +535,7 @@ struct Reader {
     pending_requests: PendingRequests,
     translator: Translator,
     closed: Arc<AtomicBool>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    events_tx: EventSink,
 }
 
 impl Reader {
@@ -664,5 +673,6 @@ fn spawn_reader(stdout: ChildStdout, reader: Reader) -> JoinHandle<()> {
             state: SessionState::Error,
         });
         reader.send(events);
+        reader.events_tx.close();
     })
 }

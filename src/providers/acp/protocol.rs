@@ -6,8 +6,8 @@ use uuid::Uuid;
 use crate::contract::{
     CommandDescriptor, ContentBlock, HarnessEvent, InteractionAnswer, InteractionId,
     InteractionKind, InteractionOption, InteractionRequest, InteractionResponse, ItemDelta, ItemId,
-    ItemKind, ItemStatus, McpServerConfig, MessageRole, ModeInfo, ModelInfo, SessionConfig,
-    SessionId, TurnId, TurnStatus, Usage,
+    ItemKind, ItemStatus, McpServerConfig, MessageRole, ModeInfo, ModelInfo, NoticeLevel,
+    SessionConfig, SessionId, TurnId, TurnStatus, Usage,
 };
 use crate::error::HarnessError;
 
@@ -67,6 +67,30 @@ impl AcpTranslator {
 
     pub fn context_usage_event(&self) -> Option<HarnessEvent> {
         HarnessEvent::context_usage(self.context_tokens, self.context_window)
+    }
+
+    /// Fails whatever turn is active, for an agent process that is gone.
+    pub fn abort_turn(&mut self, message: &str) -> Vec<HarnessEvent> {
+        let Some(turn_id) = self.active_turn_id.take() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        self.flush_open_items(&turn_id, &mut out);
+        for event in &mut out {
+            if let HarnessEvent::ItemFinished { status, .. } = event {
+                *status = ItemStatus::Failed;
+            }
+        }
+        out.push(HarnessEvent::Notice {
+            level: NoticeLevel::Error,
+            message: message.to_owned(),
+        });
+        out.push(HarnessEvent::TurnFinished {
+            turn_id,
+            status: TurnStatus::Failed,
+            usage: None,
+        });
+        out
     }
 
     pub fn finish_turn(

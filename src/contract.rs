@@ -150,6 +150,12 @@ pub struct SessionSpec {
     pub mcp_servers: Vec<McpServerConfig>,
     #[serde(default)]
     pub provider_opts: serde_json::Value,
+    /// Set on the provider process, after `env_remove`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Inherited variables the provider process must not see.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_remove: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

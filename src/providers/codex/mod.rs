@@ -21,6 +21,7 @@ use crate::providers::codex::protocol::{
 };
 use crate::providers::codex::session::{CodexSession, Connection, RPC_TIMEOUT, SessionParts};
 use crate::providers::pi::resolve_binary_in_path;
+use crate::providers::process;
 
 const MAX_PAGES: usize = 50;
 
@@ -74,7 +75,7 @@ impl CodexProvider {
 
     fn connect(
         &self,
-        cwd: Option<&std::path::Path>,
+        spec: Option<&SessionSpec>,
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<Connection, HarnessError> {
         let mut command = Command::new(&self.config.binary);
@@ -83,8 +84,12 @@ impl CodexProvider {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
+        match spec {
+            Some(spec) => {
+                command.current_dir(&spec.cwd);
+                process::configure(&mut command, spec);
+            }
+            None => process::isolate(&mut command),
         }
         let child = command.spawn().map_err(|e| {
             HarnessError::Unavailable(format!(
@@ -284,7 +289,7 @@ impl HarnessProvider for CodexProvider {
             )?
         };
         let (tx, rx) = mpsc::channel();
-        let conn = self.connect(Some(&spec.cwd), tx)?;
+        let conn = self.connect(Some(&spec), tx)?;
         let cwd = spec.cwd.to_string_lossy().into_owned();
 
         // Catalogue requests are best effort: a missing one only trims the picker.
@@ -342,6 +347,8 @@ mod tests {
             mode: None,
             mcp_servers: Vec::new(),
             provider_opts: Value::Null,
+            env: Default::default(),
+            env_remove: Vec::new(),
         }
     }
 

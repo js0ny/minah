@@ -406,6 +406,8 @@ fn run(cli: Cli, suppress_all: bool) -> Result<(), HarnessError> {
                 mode,
                 mcp_servers: Vec::new(),
                 provider_opts: opts_val,
+                env: Default::default(),
+                env_remove: Vec::new(),
             };
 
             let (session, events) = p.open_session(spec)?;

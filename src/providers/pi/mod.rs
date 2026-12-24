@@ -19,6 +19,7 @@ use crate::providers::pi::history::{
 };
 use crate::providers::pi::paths::{PiLaunchOptions, PiPathEnv, resolve_pi_paths};
 use crate::providers::pi::rpc::PiSession;
+use crate::providers::process;
 
 pub struct PiProvider {
     id: ProviderId,
@@ -259,6 +260,7 @@ impl HarnessProvider for PiProvider {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        process::configure(&mut cmd, &spec);
 
         if opts.agent_dir.is_some() {
             cmd.env("PI_CODING_AGENT_DIR", &resolved.agent_dir);

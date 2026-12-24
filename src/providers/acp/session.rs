@@ -20,6 +20,7 @@ use crate::providers::acp::protocol::{
     AcpTranslator, build_acp_elicitation_response, build_acp_mcp_servers,
     build_acp_permission_response, build_acp_prompt_blocks, parse_acp_session_response,
 };
+use crate::providers::process::{EventSink, terminate_process_group};
 
 const DEFAULT_ACP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -46,9 +47,9 @@ pub struct AcpSession {
     pending_interactions: Arc<Mutex<HashMap<InteractionId, PendingInteraction>>>,
     in_flight_prompt: Arc<Mutex<Option<InFlightPrompt>>>,
     translator: Arc<Mutex<AcpTranslator>>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    events_tx: EventSink,
     req_seq: AtomicU64,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -74,6 +75,8 @@ impl AcpSession {
             Arc::new(Mutex::new(HashMap::new()));
         let in_flight_prompt: Arc<Mutex<Option<InFlightPrompt>>> = Arc::new(Mutex::new(None));
         let translator = Arc::new(Mutex::new(AcpTranslator::new(Default::default())));
+        let closed = Arc::new(AtomicBool::new(false));
+        let events_tx = EventSink::new(events_tx);
         let suppressing_history_replay = Arc::new(AtomicBool::new(spec.resume.is_some()));
 
         let reader_handle = spawn_reader(
@@ -85,6 +88,7 @@ impl AcpSession {
                 in_flight_prompt: Arc::clone(&in_flight_prompt),
                 translator: Arc::clone(&translator),
                 suppressing_history_replay: Arc::clone(&suppressing_history_replay),
+                closed: Arc::clone(&closed),
                 events_tx: events_tx.clone(),
             },
         );
@@ -99,7 +103,7 @@ impl AcpSession {
             translator,
             events_tx,
             req_seq: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
+            closed,
             reader_handle: Mutex::new(Some(reader_handle)),
         };
 
@@ -317,6 +321,11 @@ impl HarnessSession for AcpSession {
             if let Ok(mut slot) = self.in_flight_prompt.lock() {
                 *slot = None;
             }
+            if let Ok(mut tr) = self.translator.lock() {
+                for event in tr.abort_turn(&err.to_string()) {
+                    let _ = self.events_tx.send(event);
+                }
+            }
             return Err(err);
         }
 
@@ -452,22 +461,26 @@ impl HarnessSession for AcpSession {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let _ = write_json_line(
-            &self.stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "method": "session/close",
-                "params": { "sessionId": self.session_id.as_str() }
-            }),
-        );
-        if let Ok(mut stdin_guard) = self.stdin.lock() {
-            let _ = stdin_guard.take();
+        // A held stdin means a write is blocked on an agent that stopped reading.
+        if let Ok(mut stdin_guard) = self.stdin.try_lock()
+            && let Some(writer) = stdin_guard.as_mut()
+        {
+            let _ = write_frame_line(
+                writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/close",
+                    "params": { "sessionId": self.session_id.as_str() }
+                }),
+            );
         }
         if let Ok(mut child_guard) = self.child.lock()
             && let Some(mut child) = child_guard.take()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_process_group(&mut child);
+        }
+        if let Ok(mut stdin_guard) = self.stdin.lock() {
+            let _ = stdin_guard.take();
         }
         if let Ok(mut handle_guard) = self.reader_handle.lock()
             && let Some(handle) = handle_guard.take()
@@ -497,6 +510,10 @@ fn write_json_line(
     let Some(writer) = guard.as_mut() else {
         return Err(HarnessError::Closed);
     };
+    write_frame_line(writer, frame)
+}
+
+fn write_frame_line(writer: &mut BufWriter<ChildStdin>, frame: &Value) -> Result<(), HarnessError> {
     let line = serde_json::to_string(frame)?;
     debug!(target: "minah.acp.rpc", "-> {line}");
     writer.write_all(line.as_bytes())?;
@@ -512,7 +529,8 @@ struct ReaderState {
     in_flight_prompt: Arc<Mutex<Option<InFlightPrompt>>>,
     translator: Arc<Mutex<AcpTranslator>>,
     suppressing_history_replay: Arc<AtomicBool>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    closed: Arc<AtomicBool>,
+    events_tx: EventSink,
 }
 
 fn spawn_reader(stdout: ChildStdout, state: ReaderState) -> JoinHandle<()> {
@@ -523,6 +541,7 @@ fn spawn_reader(stdout: ChildStdout, state: ReaderState) -> JoinHandle<()> {
         in_flight_prompt,
         translator,
         suppressing_history_replay,
+        closed,
         events_tx,
     } = state;
     thread::spawn(move || {
@@ -701,6 +720,32 @@ fn spawn_reader(stdout: ChildStdout, state: ReaderState) -> JoinHandle<()> {
             }
         }
 
+        if !closed.load(Ordering::Acquire) {
+            const CRASHED: &str = "acp agent exited unexpectedly";
+            if let Ok(mut slot) = in_flight_prompt.lock() {
+                *slot = None;
+            }
+            if let Ok(mut map) = pending_interactions.lock() {
+                map.clear();
+            }
+            let mut events = match translator.lock() {
+                Ok(mut tr) => tr.abort_turn(CRASHED),
+                Err(_) => Vec::new(),
+            };
+            if events.is_empty() {
+                events.push(HarnessEvent::Notice {
+                    level: NoticeLevel::Error,
+                    message: CRASHED.into(),
+                });
+            }
+            events.push(HarnessEvent::SessionStateChanged {
+                state: SessionState::Error,
+            });
+            for event in events {
+                let _ = events_tx.send(event);
+            }
+            events_tx.close();
+        }
         if let Ok(mut map) = pending_rpc.lock() {
             map.clear();
         }

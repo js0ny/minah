@@ -2,6 +2,7 @@ pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod pi;
+pub(crate) mod process;
 
 use crate::provider::ProviderRegistry;
 use crate::providers::acp::antigravity::antigravity_provider;
