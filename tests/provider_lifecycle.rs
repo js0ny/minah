@@ -262,3 +262,32 @@ fn a_rejected_answer_keeps_the_request_and_only_one_valid_answer_consumes_it() {
         assert_eq!(resolved, 1, "{who}");
     });
 }
+
+#[test]
+fn a_codex_turn_that_completes_at_once_does_not_block_the_next() {
+    for_each_provider(&[("QUICK", "1")], &[], |who, _cwd, session, events| {
+        if who != "codex" {
+            return;
+        }
+        for _ in 0..200 {
+            let turn_id = session
+                .send_turn(TurnInput {
+                    blocks: vec![ContentBlock::Text { text: "hi".into() }],
+                    mode: TurnMode::Normal,
+                })
+                .unwrap();
+            let mut seen = Vec::new();
+            loop {
+                match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    HarnessEvent::TurnStarted { turn_id } => seen.push(("started", turn_id)),
+                    HarnessEvent::TurnFinished { turn_id, .. } => {
+                        seen.push(("finished", turn_id));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(seen, [("started", turn_id.clone()), ("finished", turn_id)]);
+        }
+    });
+}

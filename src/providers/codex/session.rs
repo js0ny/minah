@@ -27,12 +27,18 @@ use crate::providers::process::{EventSink, shut_down};
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_GRACE: Duration = Duration::from_secs(3);
+const TURN_START: &str = "turn/start";
 const USAGE_UPDATED: &str = "thread/tokenUsage/updated";
 
 type Stdin = Arc<Mutex<Option<BufWriter<ChildStdin>>>>;
-type PendingRpc = Arc<Mutex<HashMap<u64, mpsc::SyncSender<Result<Value, Value>>>>>;
+type PendingRpc = Arc<Mutex<HashMap<u64, PendingCall>>>;
 type PendingRequests = Arc<Mutex<HashMap<InteractionId, PendingServerRequest>>>;
 type Translator = Arc<Mutex<ThreadSlot>>;
+
+struct PendingCall {
+    starts_turn: bool,
+    reply: mpsc::SyncSender<Result<Value, Value>>,
+}
 
 #[derive(Default)]
 struct ThreadSlot {
@@ -116,7 +122,11 @@ impl Connection {
     ) -> Result<Value, HarnessError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
-        lock(&self.pending_rpc)?.insert(id, tx);
+        let call = PendingCall {
+            starts_turn: method == TURN_START,
+            reply: tx,
+        };
+        lock(&self.pending_rpc)?.insert(id, call);
         let forget = || {
             if let Ok(mut map) = self.pending_rpc.lock() {
                 map.remove(&id);
@@ -342,14 +352,11 @@ impl CodexSession {
             ));
         }
         let params = self.turn_start_params(input)?;
-        let result = self.conn.call("turn/start", params, RPC_TIMEOUT)?;
+        let result = self.conn.call(TURN_START, params, RPC_TIMEOUT)?;
         let turn_id = result
             .pointer("/turn/id")
             .and_then(Value::as_str)
-            .ok_or_else(|| HarnessError::Protocol("turn/start returned no turn id".into()))?
-            .to_owned();
-        let events = self.conn.with_translator(|tr| tr.begin_turn(&turn_id))?;
-        self.conn.emit(events);
+            .ok_or_else(|| HarnessError::Protocol("turn/start returned no turn id".into()))?;
         Ok(TurnId::new(turn_id))
     }
 }
@@ -541,13 +548,31 @@ impl Reader {
     fn on_frame(&self, frame: Value) -> bool {
         match classify(frame) {
             Some(Incoming::Response { id, result }) => {
-                if let Some(id) = id.as_u64()
-                    && let Ok(mut map) = self.pending_rpc.lock()
-                    && let Some(tx) = map.remove(&id)
+                let call = id
+                    .as_u64()
+                    .and_then(|id| self.pending_rpc.lock().ok()?.remove(&id));
+                let Some(call) = call else {
+                    return true;
+                };
+                let mut open = true;
+                // Opened here rather than by the caller: the turn may complete, or the process
+                // die, in the very next frames.
+                if call.starts_turn
+                    && let Ok(result) = &result
+                    && let Some(turn_id) = result.pointer("/turn/id").and_then(Value::as_str)
                 {
-                    let _ = tx.send(result);
+                    let events = match self.translator.lock() {
+                        Ok(mut slot) => slot
+                            .translator
+                            .as_mut()
+                            .map(|tr| tr.begin_turn(turn_id))
+                            .unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    };
+                    open = self.send(events);
                 }
-                true
+                let _ = call.reply.send(result);
+                open
             }
             Some(Incoming::Request { id, method, params }) => {
                 self.on_server_request(&id, &method, &params)

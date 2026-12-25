@@ -1,6 +1,9 @@
 #!/bin/sh
-# Answers every request of the four protocols alike, and dies on a prompt when `CRASH` is set. With `ASK`,
-# a prompt raises permission request 900 (not on pi) and its replies land in `replies.txt`.
+# Answers every request of the four protocols alike. Switched by environment variables:
+# IGNORE_TERM  survive SIGTERM
+# CRASH        die on a prompt
+# ASK          raise permission request 900 on a prompt (not on pi); replies go to replies.txt
+# QUICK        complete a codex turn along with the response that starts it
 env > env.txt
 [ -n "$IGNORE_TERM" ] && trap '' TERM
 sleep 300 </dev/null >/dev/null 2>&1 &
@@ -16,7 +19,7 @@ while IFS= read -r line; do
     *'"method":"'*)
       [ -n "$id" ] || continue
       case "$line" in *'"session/prompt"'*) ;; *)
-        echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"s","thread":{"id":"s"},"turn":{"id":"u"},"data":[]}}' ;;
+        echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"s","thread":{"id":"s"},"turn":{"id":"u'"$id"'"},"data":[]}}' ;;
       esac ;;
     *'"type":"user"'*) ;;
     *)
@@ -29,8 +32,12 @@ while IFS= read -r line; do
     *'"type":"prompt"'*|*'"session/prompt"'*|*'"turn/start"'*|*'"type":"user"'*)
       [ -n "$CRASH" ] && kill -9 $$ ;;
   esac
-  [ -n "$ASK" ] || continue
-  case "$line" in
+  [ -n "$QUICK" ] && case "$line" in
+    *'"turn/start"'*)
+      echo '{"method":"turn/started","params":{"threadId":"s","turn":{"id":"u'"$id"'"}}}'
+      echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"u'"$id"'"}}}' ;;
+  esac
+  [ -n "$ASK" ] && case "$line" in
     *'"session/prompt"'*)
       echo '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"options":[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"once","name":"Once","kind":"allow_once"}]}}' ;;
     *'"turn/start"'*)
