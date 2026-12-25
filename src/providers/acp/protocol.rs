@@ -662,23 +662,33 @@ pub fn build_acp_permission_response(
     available_options: &[InteractionOption],
 ) -> Result<Value, HarnessError> {
     let outcome = match &resp.answer {
-        InteractionAnswer::Selected { option_id } => json!({
-            "outcome": "selected",
-            "optionId": option_id,
-        }),
+        InteractionAnswer::Selected { option_id } => {
+            if !available_options.iter().any(|o| &o.id == option_id) {
+                return Err(HarnessError::InvalidArgument(format!(
+                    "unknown option: {option_id}"
+                )));
+            }
+            json!({
+                "outcome": "selected",
+                "optionId": option_id,
+            })
+        }
         InteractionAnswer::Cancelled => json!({
             "outcome": "cancelled",
         }),
         InteractionAnswer::Confirmed { confirmed: true } => {
-            let option_id = available_options
+            // A bare confirmation must never widen into a lasting grant.
+            let option = available_options
                 .iter()
-                .find(|o| o.kind.as_deref().is_some_and(|k| k.starts_with("allow")))
-                .or_else(|| available_options.first())
-                .map(|o| o.id.as_str())
-                .unwrap_or("allow_once");
+                .find(|o| o.kind.as_deref() == Some("allow_once"))
+                .ok_or_else(|| {
+                    HarnessError::InvalidArgument(
+                        "no one-time permission is offered; select an option explicitly".into(),
+                    )
+                })?;
             json!({
                 "outcome": "selected",
-                "optionId": option_id,
+                "optionId": option.id,
             })
         }
         InteractionAnswer::Confirmed { confirmed: false } => json!({
@@ -969,6 +979,71 @@ mod tests {
                 "result": { "action": "cancel" }
             })
         );
+    }
+
+    fn answer_permission(
+        options: &[(&str, &str)],
+        answer: InteractionAnswer,
+    ) -> Result<Value, HarnessError> {
+        let options: Vec<InteractionOption> = options
+            .iter()
+            .map(|(id, kind)| InteractionOption {
+                id: (*id).into(),
+                label: (*id).into(),
+                kind: Some((*kind).into()),
+            })
+            .collect();
+        build_acp_permission_response(
+            &json!(1),
+            &InteractionResponse {
+                id: InteractionId::new("ix"),
+                answer,
+            },
+            &options,
+        )
+        .map(|frame| frame["result"]["outcome"].clone())
+    }
+
+    #[test]
+    fn plain_confirmation_only_grants_a_one_time_permission() {
+        let once = ("o", "allow_once");
+        let always = ("a", "allow_always");
+        let reject = ("r", "reject_once");
+        let confirm = InteractionAnswer::Confirmed { confirmed: true };
+
+        for options in [[once, always, reject], [reject, always, once]] {
+            assert_eq!(
+                answer_permission(&options, confirm.clone()).unwrap(),
+                json!({ "outcome": "selected", "optionId": "o" })
+            );
+        }
+        for options in [&[always][..], &[reject], &[always, reject], &[]] {
+            let result = answer_permission(options, confirm.clone());
+            assert!(
+                matches!(result, Err(HarnessError::InvalidArgument(_))),
+                "{options:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_permission_must_be_an_offered_option() {
+        let select = |id: &str| {
+            answer_permission(
+                &[("a", "allow_always")],
+                InteractionAnswer::Selected {
+                    option_id: id.into(),
+                },
+            )
+        };
+        assert_eq!(
+            select("a").unwrap(),
+            json!({ "outcome": "selected", "optionId": "a" })
+        );
+        assert!(matches!(
+            select("allow_once"),
+            Err(HarnessError::InvalidArgument(_))
+        ));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod claude;
 pub mod codex;
+mod interaction;
 pub mod pi;
 pub(crate) mod process;
 

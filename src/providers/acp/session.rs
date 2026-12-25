@@ -20,6 +20,7 @@ use crate::providers::acp::protocol::{
     AcpTranslator, build_acp_elicitation_response, build_acp_mcp_servers,
     build_acp_permission_response, build_acp_prompt_blocks, parse_acp_session_response,
 };
+use crate::providers::interaction::take_reply;
 use crate::providers::process::{EventSink, terminate_process_group};
 
 const DEFAULT_ACP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -342,29 +343,19 @@ impl HarnessSession for AcpSession {
     }
 
     fn respond_interaction(&self, resp: InteractionResponse) -> Result<(), HarnessError> {
-        let pending = {
-            let mut map = self.pending_interactions.lock().map_err(|_| {
-                HarnessError::Protocol("pending interactions mutex poisoned".into())
-            })?;
-            map.remove(&resp.id)
-        };
-
-        let Some(pending) = pending else {
-            return Err(HarnessError::InvalidArgument(format!(
-                "unknown pending interaction id: {}",
-                resp.id
-            )));
-        };
-
-        let frame = match pending {
-            PendingInteraction::Permission {
-                jsonrpc_id,
-                options,
-            } => build_acp_permission_response(&jsonrpc_id, &resp, &options)?,
-            PendingInteraction::Elicitation { jsonrpc_id } => {
-                build_acp_elicitation_response(&jsonrpc_id, &resp)?
-            }
-        };
+        let frame = take_reply(
+            &self.pending_interactions,
+            &resp.id,
+            |pending| match pending {
+                PendingInteraction::Permission {
+                    jsonrpc_id,
+                    options,
+                } => build_acp_permission_response(jsonrpc_id, &resp, options),
+                PendingInteraction::Elicitation { jsonrpc_id } => {
+                    build_acp_elicitation_response(jsonrpc_id, &resp)
+                }
+            },
+        )?;
         self.write_frame(&frame)?;
         let _ = self
             .events_tx

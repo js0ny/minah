@@ -14,7 +14,8 @@ use minah::providers::pi::PiProvider;
 use minah::*;
 use tempfile::tempdir;
 
-/// Answers every request of the four protocols alike, and dies on a prompt when `CRASH` is set.
+/// Answers every request of the four protocols alike, and dies on a prompt when `CRASH` is set. With `ASK`,
+/// a prompt raises permission request 900 (not on pi) and its replies land in `replies.txt`.
 const FAKE: &str = r#"#!/bin/sh
 env > env.txt
 [ -n "$IGNORE_TERM" ] && trap '' TERM
@@ -22,6 +23,9 @@ sleep 300 </dev/null >/dev/null 2>&1 &
 echo $! > tool.pid
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"\(request_id\|id\)":"\{0,1\}\([^",}]*\)"\{0,1\}.*/\2/p')
+  case "$line" in
+    *'"type":"control_response"'*|*'"id":900'*) printf '%s\n' "$line" >> replies.txt; continue ;;
+  esac
   case "$line" in
     *'"type":"control_request"'*)
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{}}}' ;;
@@ -40,6 +44,15 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"prompt"'*|*'"session/prompt"'*|*'"turn/start"'*|*'"type":"user"'*)
       [ -n "$CRASH" ] && kill -9 $$ ;;
+  esac
+  [ -n "$ASK" ] || continue
+  case "$line" in
+    *'"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"options":[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"once","name":"Once","kind":"allow_once"}]}}' ;;
+    *'"turn/start"'*)
+      echo '{"id":900,"method":"item/commandExecution/requestApproval","params":{"command":"ls","turnId":"u","itemId":"i"}}' ;;
+    *'"type":"user"'*)
+      echo '{"type":"control_request","request_id":"900","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"i","input":{"command":"ls"}}}' ;;
   esac
 done
 "#;
@@ -221,5 +234,75 @@ fn a_crash_mid_turn_fails_the_turn_and_ends_the_event_stream() {
         assert!(started.elapsed() < Duration::from_secs(5), "{who}");
         drop(session);
         assert_gone(who, tool_pid(cwd));
+    });
+}
+
+#[test]
+fn a_rejected_answer_keeps_the_request_and_only_one_valid_answer_consumes_it() {
+    for_each_provider(&[("ASK", "1")], &[], |who, cwd, session, events| {
+        if who == "pi" {
+            return;
+        }
+        session
+            .send_turn(TurnInput {
+                blocks: vec![ContentBlock::Text { text: "hi".into() }],
+                mode: TurnMode::Normal,
+            })
+            .unwrap();
+        let id = loop {
+            match events.recv_timeout(Duration::from_secs(10)) {
+                Ok(HarnessEvent::InteractionRequested(request)) => break request.id,
+                Ok(_) => {}
+                Err(err) => panic!("{who}: no interaction: {err}"),
+            }
+        };
+        let respond = |answer| {
+            session.respond_interaction(InteractionResponse {
+                id: id.clone(),
+                answer,
+            })
+        };
+
+        let rejected = respond(InteractionAnswer::Text {
+            value: "yes".into(),
+        });
+        assert!(
+            matches!(rejected, Err(HarnessError::InvalidArgument(_))),
+            "{who}: {rejected:?}"
+        );
+
+        let confirm = || respond(InteractionAnswer::Confirmed { confirmed: true });
+        let results = std::thread::scope(|scope| {
+            let threads = [scope.spawn(confirm), scope.spawn(confirm)];
+            threads.map(|t| t.join().unwrap())
+        });
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{who}: {results:?}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let replies = loop {
+            let text = fs::read_to_string(cwd.join("replies.txt")).unwrap_or_default();
+            if text.ends_with('\n') {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "{who}: no reply was written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(replies.lines().count(), 1, "{who}: {replies}");
+        let approval = match who {
+            "acp" => r#""optionId":"once""#,
+            "codex" => r#""decision":"accept""#,
+            _ => r#""behavior":"allow""#,
+        };
+        assert!(replies.contains(approval), "{who}: {replies}");
+
+        let mut resolved = 0;
+        while let Ok(event) = events.try_recv() {
+            resolved += usize::from(matches!(event, HarnessEvent::InteractionResolved { .. }));
+        }
+        assert_eq!(resolved, 1, "{who}");
     });
 }

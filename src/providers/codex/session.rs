@@ -21,6 +21,7 @@ use crate::providers::codex::protocol::{
     rpc_error, rpc_error_message, rpc_notification, rpc_request, rpc_result, thinking_levels,
     translate_server_request,
 };
+use crate::providers::interaction::take_reply;
 use crate::providers::process::{EventSink, shut_down};
 
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -406,17 +407,11 @@ impl HarnessSession for CodexSession {
     }
 
     fn respond_interaction(&self, resp: InteractionResponse) -> Result<(), HarnessError> {
-        let pending = lock(&self.conn.pending_requests)?
-            .remove(&resp.id)
-            .ok_or_else(|| {
-                HarnessError::InvalidArgument(format!(
-                    "unknown pending interaction id: {}",
-                    resp.id
-                ))
-            })?;
-        let result = build_server_response(&pending, &resp.answer)?;
-        self.conn
-            .write_frame(&rpc_result(&pending.rpc_id, result))?;
+        let frame = take_reply(&self.conn.pending_requests, &resp.id, |pending| {
+            let result = build_server_response(pending, &resp.answer)?;
+            Ok(rpc_result(&pending.rpc_id, result))
+        })?;
+        self.conn.write_frame(&frame)?;
         self.conn
             .emit(vec![HarnessEvent::InteractionResolved { id: resp.id }]);
         Ok(())

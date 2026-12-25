@@ -21,6 +21,7 @@ use crate::providers::claude::protocol::{
     build_user_message, control_error, control_request, control_success, parse_initialize,
     thinking_levels, translate_tool_request,
 };
+use crate::providers::interaction::take_reply;
 use crate::providers::process::{EventSink, shut_down};
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -234,19 +235,11 @@ impl HarnessSession for ClaudeSession {
     }
 
     fn respond_interaction(&self, resp: InteractionResponse) -> Result<(), HarnessError> {
-        let pending = self
-            .pending_tools
-            .lock()
-            .map_err(|_| HarnessError::Protocol("pending tools mutex poisoned".into()))?
-            .remove(&resp.id)
-            .ok_or_else(|| {
-                HarnessError::InvalidArgument(format!(
-                    "unknown pending interaction id: {}",
-                    resp.id
-                ))
-            })?;
-        let response = build_tool_response(&pending, &resp.answer)?;
-        self.write_frame(&control_success(&pending.request_id, response))?;
+        let frame = take_reply(&self.pending_tools, &resp.id, |pending| {
+            let response = build_tool_response(pending, &resp.answer)?;
+            Ok(control_success(&pending.request_id, response))
+        })?;
+        self.write_frame(&frame)?;
         let _ = self
             .events_tx
             .send(HarnessEvent::InteractionResolved { id: resp.id });
