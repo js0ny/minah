@@ -8,6 +8,8 @@
 env > env.txt
 echo $$ > agent.pid
 [ -n "$IGNORE_TERM" ] && trap '' TERM
+# The tool inherits our stdin, so after a crash writes to it still succeed.
+exec 3<&0
 sleep 300 </dev/null >/dev/null 2>&1 &
 echo $! > tool.pid
 while IFS= read -r line; do

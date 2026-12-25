@@ -22,7 +22,7 @@ use crate::providers::codex::protocol::{
     translate_server_request,
 };
 use crate::providers::interaction::take_reply;
-use crate::providers::process::{EventSink, shut_down};
+use crate::providers::process::{EventSink, refuse_writes, shut_down};
 
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -674,6 +674,7 @@ fn spawn_reader(stdout: ChildStdout, reader: Reader) -> JoinHandle<()> {
             }
         }
 
+        refuse_writes(&reader.stdin);
         if let Ok(mut map) = reader.pending_rpc.lock() {
             map.clear();
         }

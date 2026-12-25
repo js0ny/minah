@@ -19,7 +19,7 @@ use crate::contract::{
 use crate::error::HarnessError;
 use crate::provider::HarnessSession;
 use crate::providers::pi::history::{parse_pi_usage, stop_reason_to_turn_status};
-use crate::providers::process::{EventSink, terminate_process_group};
+use crate::providers::process::{EventSink, refuse_writes, terminate_process_group};
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -889,7 +889,7 @@ fn extract_text_from_message(msg: &Value) -> String {
 
 pub struct PiSession {
     session_id: SessionId,
-    stdin: Mutex<Option<BufWriter<ChildStdin>>>,
+    stdin: Arc<Mutex<Option<BufWriter<ChildStdin>>>>,
     child: Mutex<Option<Child>>,
     pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<Value>>>>,
     translator: Arc<Mutex<PiRpcTranslator>>,
@@ -919,8 +919,10 @@ impl PiSession {
         let closed = Arc::new(AtomicBool::new(false));
         let events_tx = EventSink::new(events_tx);
 
+        let stdin = Arc::new(Mutex::new(Some(BufWriter::new(stdin))));
         let reader_handle = spawn_reader(
             stdout,
+            Arc::clone(&stdin),
             Arc::clone(&pending),
             Arc::clone(&translator),
             Arc::clone(&closed),
@@ -929,7 +931,7 @@ impl PiSession {
 
         let mut session = Self {
             session_id: SessionId::new("pending"),
-            stdin: Mutex::new(Some(BufWriter::new(stdin))),
+            stdin,
             child: Mutex::new(Some(child)),
             pending,
             translator,
@@ -1223,6 +1225,7 @@ impl Drop for PiSession {
 
 fn spawn_reader(
     stdout: ChildStdout,
+    stdin: Arc<Mutex<Option<BufWriter<ChildStdin>>>>,
     pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<Value>>>>,
     translator: Arc<Mutex<PiRpcTranslator>>,
     closed: Arc<AtomicBool>,
@@ -1269,6 +1272,7 @@ fn spawn_reader(
             }
         }
 
+        refuse_writes(&stdin);
         if !closed.load(Ordering::Acquire) {
             const CRASHED: &str = "pi process exited unexpectedly";
             let mut events = match translator.lock() {

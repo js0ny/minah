@@ -86,3 +86,11 @@ pub(crate) fn option_names(args: &[String]) -> Vec<&str> {
         .map(|arg| arg.split_once('=').map_or(arg.as_str(), |(name, _)| name))
         .collect()
 }
+
+/// For a reader whose provider is gone, before it fails the pending calls: a dying process can
+/// close stdout ahead of stdin, and a call written in between would wait for its full timeout.
+pub(crate) fn refuse_writes<W>(stdin: &Mutex<Option<W>>) {
+    if let Ok(mut stdin) = stdin.lock() {
+        stdin.take();
+    }
+}

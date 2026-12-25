@@ -22,7 +22,7 @@ use crate::providers::acp::protocol::{
     build_acp_permission_response, build_acp_prompt_blocks, parse_acp_session_response,
 };
 use crate::providers::interaction::take_reply;
-use crate::providers::process::{EventSink, terminate_process_group};
+use crate::providers::process::{EventSink, refuse_writes, terminate_process_group};
 
 const DEFAULT_ACP_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_NOTICE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -727,6 +727,7 @@ fn spawn_reader(stdout: ChildStdout, state: ReaderState) -> JoinHandle<()> {
             }
         }
 
+        refuse_writes(&stdin);
         if !closed.load(Ordering::Acquire) {
             const CRASHED: &str = "acp agent exited unexpectedly";
             if let Ok(mut slot) = in_flight_prompt.lock() {
