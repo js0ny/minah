@@ -1209,6 +1209,7 @@ impl HarnessSession for PiSession {
         let _ = self.events_tx.send(HarnessEvent::SessionStateChanged {
             state: SessionState::Closed,
         });
+        self.events_tx.close();
         Ok(())
     }
 }

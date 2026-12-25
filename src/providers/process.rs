@@ -55,7 +55,7 @@ pub(crate) fn terminate_process_group(child: &mut Child) {
 }
 
 /// The sending half of a session's event stream. Closing it ends the stream for the receiver
-/// even while the crashed session is still held and could be called.
+/// even while the ended session is still held and could be called.
 #[derive(Clone)]
 pub(crate) struct EventSink(Arc<Mutex<Option<mpsc::Sender<HarnessEvent>>>>);
 

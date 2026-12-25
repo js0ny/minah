@@ -507,6 +507,7 @@ impl CodexSession {
         self.conn.emit(vec![HarnessEvent::SessionStateChanged {
             state: SessionState::Closed,
         }]);
+        self.conn.events_tx.close();
         Ok(())
     }
 }

@@ -80,6 +80,8 @@ pub trait HarnessSession: Send + Sync {
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, HarnessError>;
 
+    /// Ends the session. `Closed` is the last event: the stream then disconnects, even while the
+    /// session is still held.
     fn close(&self) -> Result<(), HarnessError>;
 
     /// `close` without waiting for the provider to exit by itself, for one that is stuck.

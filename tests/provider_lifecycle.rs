@@ -411,3 +411,30 @@ fn ending_an_acp_session_never_waits_for_a_full_pipe() {
         });
     }
 }
+
+#[test]
+fn ending_a_session_that_is_still_held_ends_the_event_stream() {
+    type End = fn(&dyn HarnessSession) -> Result<(), HarnessError>;
+    let ends: [End; 2] = [|session| session.close(), |session| session.terminate()];
+    for end in ends {
+        for_each_provider(&[], &[], |who, _cwd, session, events| {
+            end(session.as_ref()).unwrap();
+            let mut last = None;
+            let ended = loop {
+                match events.recv_timeout(Duration::from_secs(5)) {
+                    Ok(event) => last = Some(event),
+                    Err(err) => break err,
+                }
+            };
+            assert_eq!(ended, RecvTimeoutError::Disconnected, "{who}");
+            assert_eq!(
+                last,
+                Some(HarnessEvent::SessionStateChanged {
+                    state: SessionState::Closed
+                }),
+                "{who}"
+            );
+            drop(session);
+        });
+    }
+}
