@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::contract::{
     HarnessEvent, InteractionId, InteractionResponse, NoticeLevel, SessionConfigPatch, SessionId,
-    SessionState, TurnId, TurnInput, TurnMode,
+    SessionState, TurnId, TurnInput, TurnMode, TurnReceipt,
 };
 use crate::error::HarnessError;
 use crate::provider::HarnessSession;
@@ -196,7 +196,7 @@ impl HarnessSession for ClaudeSession {
         &self.session_id
     }
 
-    fn send_turn(&self, input: TurnInput) -> Result<TurnId, HarnessError> {
+    fn send_turn(&self, input: TurnInput) -> Result<TurnReceipt, HarnessError> {
         if input.mode != TurnMode::Normal {
             return Err(HarnessError::Unsupported(
                 "claude does not support mid-turn steer or follow-up inputs".into(),
@@ -225,7 +225,7 @@ impl HarnessSession for ClaudeSession {
             }
             return Err(err);
         }
-        Ok(turn_id)
+        Ok(TurnReceipt::Started { turn_id })
     }
 
     fn interrupt(&self) -> Result<(), HarnessError> {

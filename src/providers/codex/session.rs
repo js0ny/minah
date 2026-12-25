@@ -11,7 +11,7 @@ use tracing::{trace, warn};
 
 use crate::contract::{
     HarnessEvent, InteractionId, InteractionResponse, NoticeLevel, SessionConfig,
-    SessionConfigPatch, SessionId, SessionState, TurnId, TurnInput, TurnMode,
+    SessionConfigPatch, SessionId, SessionState, TurnId, TurnInput, TurnMode, TurnReceipt,
 };
 use crate::error::HarnessError;
 use crate::provider::HarnessSession;
@@ -340,7 +340,7 @@ impl CodexSession {
         Ok(params)
     }
 
-    fn start_turn(&self, input: Vec<Value>) -> Result<TurnId, HarnessError> {
+    fn start_turn(&self, input: Vec<Value>) -> Result<TurnReceipt, HarnessError> {
         let _guard = lock(&self.starting)?;
         if self
             .conn
@@ -357,7 +357,9 @@ impl CodexSession {
             .pointer("/turn/id")
             .and_then(Value::as_str)
             .ok_or_else(|| HarnessError::Protocol("turn/start returned no turn id".into()))?;
-        Ok(TurnId::new(turn_id))
+        Ok(TurnReceipt::Started {
+            turn_id: TurnId::new(turn_id),
+        })
     }
 }
 
@@ -366,7 +368,7 @@ impl HarnessSession for CodexSession {
         &self.session_id
     }
 
-    fn send_turn(&self, input: TurnInput) -> Result<TurnId, HarnessError> {
+    fn send_turn(&self, input: TurnInput) -> Result<TurnReceipt, HarnessError> {
         let items = build_user_input(&input.blocks, &self.skills);
         if items.is_empty() {
             return Err(HarnessError::InvalidArgument(
@@ -388,11 +390,13 @@ impl HarnessSession for CodexSession {
                     }),
                     RPC_TIMEOUT,
                 )?;
-                Ok(result
-                    .get("turnId")
-                    .and_then(Value::as_str)
-                    .map(TurnId::new)
-                    .unwrap_or(turn_id))
+                Ok(TurnReceipt::Steered {
+                    turn_id: result
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .map(TurnId::new)
+                        .unwrap_or(turn_id),
+                })
             }
             TurnMode::FollowUp => Err(HarnessError::Unsupported(
                 "codex app-server has no follow-up queue; steer or wait for the turn".into(),

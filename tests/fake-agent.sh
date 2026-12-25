@@ -25,9 +25,15 @@ while IFS= read -r line; do
       esac ;;
     *'"type":"user"'*) ;;
     *)
-      echo '{"type":"response","id":"'"$id"'","success":true,"data":{"sessionId":"s"}}' ;;
+      case "$line" in
+        *'"message":"/'*) disposition=handled ;;
+        *'"type":"steer"'*|*'"type":"follow_up"'*) disposition=queued ;;
+        *) disposition=started ;;
+      esac
+      echo '{"type":"response","id":"'"$id"'","success":true,"data":{"sessionId":"s","disposition":"'"$disposition"'"}}' ;;
   esac
   case "$line" in
+    *'"message":"/'*) ;;
     *'"type":"prompt"'*) echo '{"type":"turn_start"}' ;;
   esac
   case "$line" in

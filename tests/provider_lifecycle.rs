@@ -175,8 +175,8 @@ fn a_crash_mid_turn_fails_the_turn_and_ends_the_event_stream() {
             .collect();
         assert_eq!(finished.len(), 1, "{who}: {seen:?}");
         assert_eq!(finished[0].1, TurnStatus::Failed, "{who}");
-        if let Ok(turn_id) = sent {
-            assert_eq!(finished[0].0, turn_id, "{who}");
+        if let Ok(receipt) = sent {
+            assert_eq!(Some(&finished[0].0), receipt.turn_id(), "{who}");
         }
         assert!(
             seen.iter().any(|event| matches!(
@@ -281,12 +281,13 @@ fn a_codex_turn_that_completes_at_once_does_not_block_the_next() {
             return;
         }
         for _ in 0..200 {
-            let turn_id = session
+            let receipt = session
                 .send_turn(TurnInput {
                     blocks: vec![ContentBlock::Text { text: "hi".into() }],
                     mode: TurnMode::Normal,
                 })
                 .unwrap();
+            let turn_id = receipt.turn_id().unwrap().clone();
             let mut seen = Vec::new();
             loop {
                 match events.recv_timeout(Duration::from_secs(10)).unwrap() {
@@ -437,4 +438,32 @@ fn ending_a_session_that_is_still_held_ends_the_event_stream() {
             drop(session);
         });
     }
+}
+
+#[test]
+fn pi_receipts_only_name_turns_that_events_will_carry() {
+    for_each_provider(&[], &[], |who, _cwd, session, events| {
+        if who != "pi" {
+            return;
+        }
+        let send = |text: &str, mode| {
+            session
+                .send_turn(TurnInput {
+                    blocks: vec![ContentBlock::Text { text: text.into() }],
+                    mode,
+                })
+                .unwrap()
+        };
+        assert_eq!(send("a", TurnMode::Steer), TurnReceipt::Queued);
+        assert_eq!(send("b", TurnMode::FollowUp), TurnReceipt::Queued);
+        assert_eq!(send("/command", TurnMode::Normal), TurnReceipt::Handled);
+        let receipt = send("c", TurnMode::Normal);
+        let started = loop {
+            let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let HarnessEvent::TurnStarted { turn_id } = event {
+                break turn_id;
+            }
+        };
+        assert_eq!(receipt, TurnReceipt::Started { turn_id: started });
+    });
 }

@@ -9,7 +9,7 @@ pub use contract::{
     ItemKind, ItemStatus, McpServerConfig, MessageRole, ModeInfo, ModelInfo, NoticeLevel,
     ProviderId, ProviderStatus, SessionConfig, SessionConfigPatch, SessionFilter, SessionId,
     SessionSpec, SessionState, SessionSummary, StdioCommand, StdioEnvelope, TurnId, TurnInput,
-    TurnMode, TurnStatus, Usage,
+    TurnMode, TurnReceipt, TurnStatus, Usage,
 };
 pub use error::HarnessError;
 pub use provider::{EventReceiver, HarnessProvider, HarnessSession, ProviderRegistry};

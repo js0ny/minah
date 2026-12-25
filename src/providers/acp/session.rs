@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::contract::{
     HarnessEvent, InteractionId, InteractionOption, InteractionResponse, NoticeLevel,
     SessionConfigPatch, SessionId, SessionSpec, SessionState, TurnId, TurnInput, TurnMode,
+    TurnReceipt,
 };
 use crate::error::HarnessError;
 use crate::provider::HarnessSession;
@@ -272,7 +273,7 @@ impl HarnessSession for AcpSession {
         &self.session_id
     }
 
-    fn send_turn(&self, input: TurnInput) -> Result<TurnId, HarnessError> {
+    fn send_turn(&self, input: TurnInput) -> Result<TurnReceipt, HarnessError> {
         if input.mode != TurnMode::Normal {
             return Err(HarnessError::Unsupported(
                 "acp does not support mid-turn steer or follow-up inputs".into(),
@@ -331,7 +332,7 @@ impl HarnessSession for AcpSession {
             return Err(err);
         }
 
-        Ok(turn_id)
+        Ok(TurnReceipt::Started { turn_id })
     }
 
     fn interrupt(&self) -> Result<(), HarnessError> {

@@ -118,6 +118,33 @@ pub struct TurnInput {
     pub mode: TurnMode,
 }
 
+/// What became of an accepted `TurnInput`.
+///
+/// A provider may run several turns for one input, e.g. one per round of tool calls, so
+/// `TurnFinished` for `turn_id` does not mean the work is done: `SessionState::Idle` does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnReceipt {
+    /// Opens a turn of its own; `turn_id` is the first one.
+    Started { turn_id: TurnId },
+    /// Joined a turn that was already running.
+    Steered { turn_id: TurnId },
+    /// Waits for the provider to pick it up, in a turn not known yet. An idle provider may hold
+    /// it until the next normal input.
+    Queued,
+    /// Consumed without a turn, e.g. by a provider-side command. No turn events follow.
+    Handled,
+}
+
+impl TurnReceipt {
+    pub fn turn_id(&self) -> Option<&TurnId> {
+        match self {
+            Self::Started { turn_id } | Self::Steered { turn_id } => Some(turn_id),
+            Self::Queued | Self::Handled => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpServerConfig {

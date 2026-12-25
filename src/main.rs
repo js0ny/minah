@@ -457,7 +457,7 @@ fn run(cli: Cli, suppress_all: bool) -> Result<(), HarnessError> {
                             request_id,
                             session
                                 .send_turn(input)
-                                .map(|tid| Some(json!({ "turn_id": tid }))),
+                                .and_then(|receipt| Ok(Some(serde_json::to_value(receipt)?))),
                         ),
                         StdioCommand::Interrupt { request_id } => {
                             (request_id, session.interrupt().map(|()| None))

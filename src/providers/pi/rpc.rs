@@ -14,7 +14,7 @@ use crate::contract::{
     CommandDescriptor, ContentBlock, HarnessEvent, InteractionAnswer, InteractionId,
     InteractionKind, InteractionOption, InteractionRequest, InteractionResponse, ItemDelta, ItemId,
     ItemKind, ItemStatus, MessageRole, ModelInfo, NoticeLevel, SessionConfig, SessionConfigPatch,
-    SessionId, SessionState, TurnId, TurnInput, TurnMode, TurnStatus, Usage,
+    SessionId, SessionState, TurnId, TurnInput, TurnMode, TurnReceipt, TurnStatus, Usage,
 };
 use crate::error::HarnessError;
 use crate::provider::HarnessSession;
@@ -26,6 +26,9 @@ const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct PiRpcTranslator {
     pub active_turn_id: Option<TurnId>,
     pub pending_turn_id: Option<TurnId>,
+    /// Between the first `turn_start` and `agent_settled`: further turns belong to the same run,
+    /// not to a prompt submitted meanwhile.
+    run_active: bool,
     active_text_item: Option<ItemId>,
     active_reasoning_item: Option<ItemId>,
     open_tools: HashSet<String>,
@@ -40,6 +43,7 @@ impl PiRpcTranslator {
         Self {
             active_turn_id: None,
             pending_turn_id: None,
+            run_active: false,
             active_text_item: None,
             active_reasoning_item: None,
             open_tools: HashSet::new(),
@@ -65,7 +69,24 @@ impl PiRpcTranslator {
         self.pending_turn_id = Some(turn_id);
     }
 
-    /// Takes back a pending turn pi never accepted.
+    /// The id the next run's first turn will carry, and whether this call reserved it. A prompt
+    /// still waiting for its run keeps its id: pi refuses or queues another one sent meanwhile.
+    fn reserve_turn_id(&mut self) -> (TurnId, bool) {
+        let reserved = self.pending_turn_id.is_none();
+        let turn_id = self.pending_turn_id.get_or_insert_with(new_turn_id).clone();
+        (turn_id, reserved)
+    }
+
+    fn next_turn_id(&mut self) -> TurnId {
+        let pending = if self.run_active {
+            None
+        } else {
+            self.pending_turn_id.take()
+        };
+        pending.unwrap_or_else(new_turn_id)
+    }
+
+    /// Takes back a pending turn pi did not start.
     fn clear_pending_turn(&mut self, turn_id: &TurnId) {
         if self.pending_turn_id.as_ref() == Some(turn_id) {
             self.pending_turn_id = None;
@@ -128,15 +149,17 @@ impl PiRpcTranslator {
                     });
                     self.last_stop_reason = None;
                 }
+            }
+            // `agent_end` may still be followed by a retry, a compaction or queued input.
+            "agent_settled" => {
+                self.run_active = false;
                 out.push(HarnessEvent::SessionStateChanged {
                     state: SessionState::Idle,
                 });
             }
             "turn_start" => {
-                let tid = self
-                    .pending_turn_id
-                    .take()
-                    .unwrap_or_else(|| TurnId::new(Uuid::new_v4().to_string()));
+                let tid = self.next_turn_id();
+                self.run_active = true;
                 self.active_turn_id = Some(tid.clone());
                 out.push(HarnessEvent::TurnStarted { turn_id: tid });
             }
@@ -598,10 +621,7 @@ impl PiRpcTranslator {
         if let Some(tid) = &self.active_turn_id {
             return tid.clone();
         }
-        let tid = self
-            .pending_turn_id
-            .take()
-            .unwrap_or_else(|| TurnId::new(Uuid::new_v4().to_string()));
+        let tid = self.next_turn_id();
         self.active_turn_id = Some(tid.clone());
         out.push(HarnessEvent::TurnStarted {
             turn_id: tid.clone(),
@@ -644,6 +664,19 @@ impl PiRpcTranslator {
                 output: None,
             });
         }
+    }
+}
+
+fn new_turn_id() -> TurnId {
+    TurnId::new(Uuid::new_v4().to_string())
+}
+
+/// Pi older than 0.99 reports no disposition.
+fn turn_receipt(data: &Value, mode: TurnMode, turn_id: TurnId) -> TurnReceipt {
+    match (data.get("disposition").and_then(Value::as_str), mode) {
+        (Some("handled"), _) => TurnReceipt::Handled,
+        (Some("queued"), _) | (_, TurnMode::Steer | TurnMode::FollowUp) => TurnReceipt::Queued,
+        (_, TurnMode::Normal) => TurnReceipt::Started { turn_id },
     }
 }
 
@@ -969,18 +1002,27 @@ impl PiSession {
         obj.insert("id".into(), Value::String(req_id.clone()));
         obj.insert("type".into(), Value::String(command_type.to_owned()));
 
+        self.exchange(&req_id, command_type, &body)
+    }
+
+    fn exchange(
+        &self,
+        req_id: &str,
+        command_type: &str,
+        frame: &Value,
+    ) -> Result<Value, HarnessError> {
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut map = self
                 .pending
                 .lock()
                 .map_err(|_| HarnessError::Protocol("pending map poisoned".into()))?;
-            map.insert(req_id.clone(), tx);
+            map.insert(req_id.to_owned(), tx);
         }
 
-        if let Err(err) = self.write_frame(&body) {
+        if let Err(err) = self.write_frame(frame) {
             if let Ok(mut map) = self.pending.lock() {
-                map.remove(&req_id);
+                map.remove(req_id);
             }
             return Err(err);
         }
@@ -989,7 +1031,7 @@ impl PiSession {
             Ok(v) => v,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&req_id);
+                    map.remove(req_id);
                 }
                 return Err(HarnessError::Timeout(format!("pi rpc {command_type}")));
             }
@@ -1028,57 +1070,6 @@ impl PiSession {
         }
         (None, model_spec.to_owned())
     }
-
-    fn send_turn_command(&self, input: &TurnInput) -> Result<(), HarnessError> {
-        let req_id = self.next_req_id();
-        let frame = build_pi_turn_command(&req_id, input)?;
-        let cmd_name = frame
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("prompt")
-            .to_owned();
-
-        let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut map = self
-                .pending
-                .lock()
-                .map_err(|_| HarnessError::Protocol("pending map poisoned".into()))?;
-            map.insert(req_id.clone(), tx);
-        }
-
-        if let Err(err) = self.write_frame(&frame) {
-            if let Ok(mut map) = self.pending.lock() {
-                map.remove(&req_id);
-            }
-            return Err(err);
-        }
-
-        let resp = match rx.recv_timeout(DEFAULT_RPC_TIMEOUT) {
-            Ok(v) => v,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&req_id);
-                }
-                return Err(HarnessError::Timeout(format!("pi rpc {cmd_name}")));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(HarnessError::Closed),
-        };
-
-        if !resp
-            .get("success")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            let msg = resp
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("pi turn command rejected");
-            return Err(HarnessError::Protocol(format!("{cmd_name}: {msg}")));
-        }
-
-        Ok(())
-    }
 }
 
 impl HarnessSession for PiSession {
@@ -1086,20 +1077,30 @@ impl HarnessSession for PiSession {
         &self.session_id
     }
 
-    fn send_turn(&self, input: TurnInput) -> Result<TurnId, HarnessError> {
-        let turn_id = TurnId::new(Uuid::new_v4().to_string());
-        if input.mode == TurnMode::Normal
-            && let Ok(mut tr) = self.translator.lock()
-        {
-            tr.set_pending_turn_id(turn_id.clone());
-        }
-        let sent = self.send_turn_command(&input);
-        if sent.is_err()
+    fn send_turn(&self, input: TurnInput) -> Result<TurnReceipt, HarnessError> {
+        let req_id = self.next_req_id();
+        let frame = build_pi_turn_command(&req_id, &input)?;
+        let (command, (turn_id, reserved)) = match input.mode {
+            TurnMode::Normal => {
+                let mut tr = self
+                    .translator
+                    .lock()
+                    .map_err(|_| HarnessError::Protocol("translator mutex poisoned".into()))?;
+                ("prompt", tr.reserve_turn_id())
+            }
+            TurnMode::Steer => ("steer", (new_turn_id(), false)),
+            TurnMode::FollowUp => ("follow_up", (new_turn_id(), false)),
+        };
+        let receipt = self
+            .exchange(&req_id, command, &frame)
+            .map(|data| turn_receipt(&data, input.mode, turn_id.clone()));
+        if reserved
+            && !matches!(receipt, Ok(TurnReceipt::Started { .. }))
             && let Ok(mut tr) = self.translator.lock()
         {
             tr.clear_pending_turn(&turn_id);
         }
-        sent.map(|()| turn_id)
+        receipt
     }
 
     fn interrupt(&self) -> Result<(), HarnessError> {
@@ -1325,5 +1326,100 @@ mod tests {
             .unwrap();
         assert_eq!(usage.context_tokens, Some(135));
         assert_eq!(usage.context_window, Some(272000));
+    }
+
+    fn lifecycle(events: Vec<HarnessEvent>) -> Vec<String> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                HarnessEvent::TurnStarted { turn_id } => Some(format!("started {turn_id}")),
+                HarnessEvent::TurnFinished { turn_id, .. } => Some(format!("finished {turn_id}")),
+                HarnessEvent::SessionStateChanged { state } => Some(format!("{state:?}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_run_is_idle_only_once_settled_and_never_takes_the_id_of_a_later_prompt() {
+        let mut tr = PiRpcTranslator::new(SessionConfig::default());
+        let play = |tr: &mut PiRpcTranslator, frames: &[&str]| {
+            lifecycle(
+                frames
+                    .iter()
+                    .flat_map(|kind| tr.translate_frame(&json!({ "type": kind })))
+                    .collect(),
+            )
+        };
+
+        let (first, reserved) = tr.reserve_turn_id();
+        assert!(reserved);
+        assert_eq!(tr.reserve_turn_id(), (first.clone(), false));
+        assert_eq!(
+            play(&mut tr, &["agent_start", "turn_start", "turn_end"]),
+            [
+                "Running".to_owned(),
+                format!("started {first}"),
+                format!("finished {first}")
+            ]
+        );
+
+        let (later, reserved) = tr.reserve_turn_id();
+        assert!(reserved);
+        let rest = play(
+            &mut tr,
+            &[
+                "turn_start",
+                "turn_end",
+                "agent_end",
+                "agent_start",
+                "turn_start",
+                "turn_end",
+                "agent_end",
+            ],
+        );
+        assert!(
+            !rest
+                .iter()
+                .any(|e| e == "Idle" || e.contains(later.as_str())),
+            "{rest:?}"
+        );
+        assert_eq!(play(&mut tr, &["agent_settled"]), ["Idle"]);
+        assert_eq!(play(&mut tr, &["turn_start"]), [format!("started {later}")]);
+    }
+
+    #[test]
+    fn receipts_follow_the_disposition_and_fall_back_to_the_mode() {
+        let receipt = |data: Value, mode| turn_receipt(&data, mode, TurnId::new("t"));
+        let started = TurnReceipt::Started {
+            turn_id: TurnId::new("t"),
+        };
+        for (data, mode, expected) in [
+            (
+                json!({ "disposition": "started" }),
+                TurnMode::Normal,
+                started.clone(),
+            ),
+            (
+                json!({ "disposition": "queued" }),
+                TurnMode::Normal,
+                TurnReceipt::Queued,
+            ),
+            (
+                json!({ "disposition": "handled" }),
+                TurnMode::Normal,
+                TurnReceipt::Handled,
+            ),
+            (
+                json!({ "disposition": "handled" }),
+                TurnMode::Steer,
+                TurnReceipt::Handled,
+            ),
+            (Value::Null, TurnMode::Normal, started),
+            (Value::Null, TurnMode::Steer, TurnReceipt::Queued),
+            (Value::Null, TurnMode::FollowUp, TurnReceipt::Queued),
+        ] {
+            assert_eq!(receipt(data, mode), expected);
+        }
     }
 }

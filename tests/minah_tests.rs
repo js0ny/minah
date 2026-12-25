@@ -327,6 +327,7 @@ fn pi_rpc_frame_translation_and_commands() {
         json!({"type": "extension_ui_request", "id": "ui-2", "method": "notify", "message": "Heads up", "notifyType": "warning"}),
         json!({"type": "turn_end", "message": {"stopReason": "stop", "usage": {"input": 10, "output": 5, "totalTokens": 15}}}),
         json!({"type": "agent_end"}),
+        json!({"type": "agent_settled", "aborted": false}),
     ];
 
     let all: Vec<HarnessEvent> = frames.iter().flat_map(|f| tr.translate_frame(f)).collect();

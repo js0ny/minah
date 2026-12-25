@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use crate::contract::{
     Capabilities, HarnessEvent, InteractionResponse, ProviderId, ProviderStatus,
-    SessionConfigPatch, SessionFilter, SessionId, SessionSpec, SessionSummary, TurnId, TurnInput,
+    SessionConfigPatch, SessionFilter, SessionId, SessionSpec, SessionSummary, TurnInput,
+    TurnReceipt,
 };
 use crate::error::HarnessError;
 
@@ -66,7 +67,7 @@ pub trait HarnessProvider: Send + Sync {
 pub trait HarnessSession: Send + Sync {
     fn session_id(&self) -> &SessionId;
 
-    fn send_turn(&self, input: TurnInput) -> Result<TurnId, HarnessError>;
+    fn send_turn(&self, input: TurnInput) -> Result<TurnReceipt, HarnessError>;
 
     fn interrupt(&self) -> Result<(), HarnessError>;
 
