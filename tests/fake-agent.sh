@@ -3,8 +3,10 @@
 # IGNORE_TERM  survive SIGTERM
 # CRASH        die on a prompt
 # ASK          raise permission request 900 on a prompt (not on pi); replies go to replies.txt
+# STALL        stop reading once an ACP session is open
 # QUICK        complete a codex turn along with the response that starts it
 env > env.txt
+echo $$ > agent.pid
 [ -n "$IGNORE_TERM" ] && trap '' TERM
 sleep 300 </dev/null >/dev/null 2>&1 &
 echo $! > tool.pid
@@ -44,5 +46,8 @@ while IFS= read -r line; do
       echo '{"id":900,"method":"item/commandExecution/requestApproval","params":{"command":"ls","turnId":"u","itemId":"i"}}' ;;
     *'"type":"user"'*)
       echo '{"type":"control_request","request_id":"900","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"i","input":{"command":"ls"}}}' ;;
+  esac
+  case "$line" in
+    *'"session/new"'*) [ -n "$STALL" ] && exec sleep 300 ;;
   esac
 done

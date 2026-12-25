@@ -24,6 +24,7 @@ use crate::providers::interaction::take_reply;
 use crate::providers::process::{EventSink, terminate_process_group};
 
 const DEFAULT_ACP_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOSE_NOTICE_TIMEOUT: Duration = Duration::from_millis(250);
 
 enum PendingInteraction {
     Permission {
@@ -449,21 +450,38 @@ impl HarnessSession for AcpSession {
     }
 
     fn close(&self) -> Result<(), HarnessError> {
+        self.end(true)
+    }
+
+    fn terminate(&self) -> Result<(), HarnessError> {
+        self.end(false)
+    }
+}
+
+impl AcpSession {
+    /// Writes `session/close` from a thread of its own: an agent that stopped reading would block
+    /// the write until it is killed.
+    fn announce_close(&self) {
+        let stdin = Arc::clone(&self.stdin);
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": "session/close",
+            "params": { "sessionId": self.session_id.as_str() }
+        });
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let _ = write_json_line(&stdin, &frame);
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(CLOSE_NOTICE_TIMEOUT);
+    }
+
+    fn end(&self, announce: bool) -> Result<(), HarnessError> {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        // A held stdin means a write is blocked on an agent that stopped reading.
-        if let Ok(mut stdin_guard) = self.stdin.try_lock()
-            && let Some(writer) = stdin_guard.as_mut()
-        {
-            let _ = write_frame_line(
-                writer,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/close",
-                    "params": { "sessionId": self.session_id.as_str() }
-                }),
-            );
+        if announce {
+            self.announce_close();
         }
         if let Ok(mut child_guard) = self.child.lock()
             && let Some(mut child) = child_guard.take()
@@ -501,10 +519,6 @@ fn write_json_line(
     let Some(writer) = guard.as_mut() else {
         return Err(HarnessError::Closed);
     };
-    write_frame_line(writer, frame)
-}
-
-fn write_frame_line(writer: &mut BufWriter<ChildStdin>, frame: &Value) -> Result<(), HarnessError> {
     let line = serde_json::to_string(frame)?;
     trace!(target: "minah.acp.rpc", "-> {line}");
     writer.write_all(line.as_bytes())?;

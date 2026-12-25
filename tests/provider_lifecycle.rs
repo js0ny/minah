@@ -351,3 +351,63 @@ fn debug_logs_never_show_mcp_credentials() {
         assert!(leaks.is_empty(), "{leaks:#?}");
     }
 }
+
+/// Leaves the pipe full but its lock free: the next write blocks however short it is.
+#[cfg(target_os = "linux")]
+fn fill_acp_stdin(session: &dyn HarnessSession, cwd: &Path) {
+    use std::os::fd::AsRawFd;
+    let prompt = |text: String| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session.session_id().as_str(),
+                "prompt": [{ "type": "text", "text": text }],
+            }
+        })
+    };
+    let agent = fs::read_to_string(cwd.join("agent.pid")).unwrap();
+    let stdin = fs::File::open(format!("/proc/{}/fd/0", agent.trim())).unwrap();
+    let capacity = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    let capacity = usize::try_from(capacity).unwrap();
+    let newline = 1;
+    let text = "a".repeat(capacity - newline - prompt(String::new()).to_string().len());
+    session
+        .send_turn(TurnInput {
+            blocks: vec![ContentBlock::Text { text }],
+            mode: TurnMode::Normal,
+        })
+        .unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn ending_an_acp_session_never_waits_for_a_full_pipe() {
+    type End = fn(Box<dyn HarnessSession>);
+    let ends: [(&str, End); 3] = [
+        ("terminate", |session| session.terminate().unwrap()),
+        ("close", |session| session.close().unwrap()),
+        ("drop", |session| drop(session)),
+    ];
+    for (how, end) in ends {
+        for_each_provider(&[("STALL", "1")], &[], |who, cwd, session, _events| {
+            if who != "acp" {
+                return;
+            }
+            let tool = tool_pid(cwd);
+            let (done, ended) = std::sync::mpsc::channel();
+            let dir = cwd.to_owned();
+            std::thread::spawn(move || {
+                fill_acp_stdin(session.as_ref(), &dir);
+                end(session);
+                let _ = done.send(());
+            });
+            assert!(
+                ended.recv_timeout(Duration::from_secs(5)).is_ok(),
+                "{how} is stuck"
+            );
+            assert_gone(who, tool);
+        });
+    }
+}
