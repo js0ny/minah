@@ -2,23 +2,25 @@
   description = "minah (Minah Is Not A Harness)";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
 
-  outputs = { self, nixpkgs }:
+  outputs =
+    { self, nixpkgs }:
     let
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      packages = forAllSystems (pkgs:
+      packages = forAllSystems (
+        pkgs:
         let
-          fs = pkgs.lib.fileset;
+          lib = pkgs.lib;
+          fs = lib.fileset;
           minah = pkgs.rustPlatform.buildRustPackage {
             pname = "minah";
             version = "0.1.0";
@@ -33,16 +35,19 @@
             };
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.pkg-config ];
-            meta = with pkgs.lib; {
+            meta = {
               description = "Application-agnostic contract and provider runtime for heterogeneous agent harnesses";
               mainProgram = "minah";
+              license = lib.licenses.mit;
+              sourceProvenance = [ lib.sourceTypes.fromSource ];
             };
           };
         in
         {
           inherit minah;
           default = minah;
-        });
+        }
+      );
 
       apps = forAllSystems (pkgs: {
         default = {

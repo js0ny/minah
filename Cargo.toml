@@ -3,6 +3,9 @@ name = "minah"
 version = "0.1.0"
 edition = "2024"
 description = "Application-agnostic contract and provider runtime for heterogeneous agent harnesses"
+license = "MIT"
+authors = ["js0ny"]
+repository = "https://github.com/js0ny/minah"
 
 [lib]
 name = "minah"
