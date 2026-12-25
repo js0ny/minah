@@ -78,3 +78,11 @@ impl EventSink {
         }
     }
 }
+
+/// The option names of a command line, for logs: the values may hold credentials.
+pub(crate) fn option_names(args: &[String]) -> Vec<&str> {
+    args.iter()
+        .filter(|arg| arg.starts_with('-'))
+        .map(|arg| arg.split_once('=').map_or(arg.as_str(), |(name, _)| name))
+        .collect()
+}

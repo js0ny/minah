@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use crate::contract::{
@@ -356,7 +356,7 @@ fn write_json_line(
         .map_err(|_| HarnessError::Protocol("stdin mutex poisoned".into()))?;
     let writer = guard.as_mut().ok_or(HarnessError::Closed)?;
     let line = serde_json::to_string(frame)?;
-    debug!(target: "minah.claude.wire", "-> {line}");
+    trace!(target: "minah.claude.wire", "-> {line}");
     writer.write_all(line.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()?;
@@ -455,7 +455,7 @@ fn spawn_reader(stdout: ChildStdout, reader: Reader) -> JoinHandle<()> {
             if trimmed.is_empty() {
                 continue;
             }
-            debug!(target: "minah.claude.wire", "<- {trimmed}");
+            trace!(target: "minah.claude.wire", "<- {trimmed}");
             let frame: Value = match serde_json::from_str(trimmed) {
                 Ok(v) => v,
                 Err(err) => {

@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tracing::{debug, warn};
+use tracing::{trace, warn};
 use uuid::Uuid;
 
 use crate::contract::{
@@ -952,7 +952,7 @@ impl PiSession {
             return Err(HarnessError::Closed);
         };
         let line = serde_json::to_string(frame)?;
-        debug!(target: "minah.pi.rpc", "-> {line}");
+        trace!(target: "minah.pi.rpc", "-> {line}");
         writer.write_all(line.as_bytes())?;
         writer.write_all(b"\n")?;
         writer.flush()?;
@@ -1236,7 +1236,7 @@ fn spawn_reader(
             if trimmed.is_empty() {
                 continue;
             }
-            debug!(target: "minah.pi.rpc", "<- {trimmed}");
+            trace!(target: "minah.pi.rpc", "<- {trimmed}");
             let frame: Value = match serde_json::from_str(trimmed) {
                 Ok(v) => v,
                 Err(err) => {

@@ -218,9 +218,10 @@ impl HarnessProvider for ClaudeProvider {
         let (args, session_id) = Self::build_command_args(&spec, &opts);
         debug!(
             target: "minah.claude",
-            "spawning {} {:?} in {}",
+            "spawning {} with options {:?} and {} MCP servers in {}",
             self.config.binary.display(),
-            args,
+            process::option_names(&args),
+            spec.mcp_servers.len(),
             spec.cwd.display()
         );
 

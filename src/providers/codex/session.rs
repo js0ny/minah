@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tracing::{debug, warn};
+use tracing::{trace, warn};
 
 use crate::contract::{
     HarnessEvent, InteractionId, InteractionResponse, NoticeLevel, SessionConfig,
@@ -524,7 +524,7 @@ fn write_json_line(
     let mut guard = lock(stdin)?;
     let writer = guard.as_mut().ok_or(HarnessError::Closed)?;
     let line = serde_json::to_string(frame)?;
-    debug!(target: "minah.codex.wire", "-> {line}");
+    trace!(target: "minah.codex.wire", "-> {line}");
     writer.write_all(line.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()?;
@@ -656,7 +656,7 @@ fn spawn_reader(stdout: ChildStdout, reader: Reader) -> JoinHandle<()> {
             if trimmed.is_empty() {
                 continue;
             }
-            debug!(target: "minah.codex.wire", "<- {trimmed}");
+            trace!(target: "minah.codex.wire", "<- {trimmed}");
             let frame: Value = match serde_json::from_str(trimmed) {
                 Ok(v) => v,
                 Err(err) => {

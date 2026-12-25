@@ -10,7 +10,7 @@ use std::sync::mpsc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::debug;
+use tracing::{debug, trace};
 
 use crate::contract::{
     Capabilities, HarnessEvent, ProviderId, ProviderStatus, SessionFilter, SessionId, SessionSpec,
@@ -95,7 +95,7 @@ impl AcpProvider {
                 "params": params,
             });
             let encoded = serde_json::to_string(&req)?;
-            debug!(target: "minah.acp.rpc", "-> {encoded}");
+            trace!(target: "minah.acp.rpc", "-> {encoded}");
             writer.write_all(encoded.as_bytes())?;
             writer.write_all(b"\n")?;
             writer.flush()?;
@@ -320,9 +320,10 @@ impl HarnessProvider for AcpProvider {
 
         debug!(
             target: "minah.acp",
-            "spawning {} {:?} in {}",
+            "spawning {} with options {:?} and {} MCP servers in {}",
             self.config.binary.display(),
-            args,
+            process::option_names(&args),
+            spec.mcp_servers.len(),
             spec.cwd.display()
         );
 

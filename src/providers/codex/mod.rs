@@ -308,7 +308,11 @@ impl HarnessProvider for CodexProvider {
             .unwrap_or_default();
 
         let (method, params) = Self::thread_params(&spec, &opts);
-        debug!(target: "minah.codex", "{method} {params}");
+        debug!(
+            target: "minah.codex",
+            "{method} with {} MCP servers",
+            spec.mcp_servers.len()
+        );
         let thread = conn.call(method, params, RPC_TIMEOUT)?;
         let thread_id = thread
             .pointer("/thread/id")

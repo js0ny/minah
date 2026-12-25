@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
@@ -40,6 +42,15 @@ fn for_each_provider(
     env_remove: &[&str],
     check: impl Fn(&str, &Path, Box<dyn HarnessSession>, EventReceiver),
 ) {
+    for_each_provider_with_mcp(&[], env, env_remove, check);
+}
+
+fn for_each_provider_with_mcp(
+    mcp_servers: &[McpServerConfig],
+    env: &[(&str, &str)],
+    env_remove: &[&str],
+    check: impl Fn(&str, &Path, Box<dyn HarnessSession>, EventReceiver),
+) {
     for provider in providers(Path::new(FAKE_AGENT)) {
         let cwd = tempdir().unwrap();
         let (session, events) = provider
@@ -48,7 +59,7 @@ fn for_each_provider(
                 resume: None,
                 model: None,
                 mode: None,
-                mcp_servers: Vec::new(),
+                mcp_servers: mcp_servers.to_vec(),
                 provider_opts: serde_json::Value::Null,
                 env: env
                     .iter()
@@ -290,4 +301,53 @@ fn a_codex_turn_that_completes_at_once_does_not_block_the_next() {
             assert_eq!(seen, [("started", turn_id.clone()), ("finished", turn_id)]);
         }
     });
+}
+
+static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+struct LogBuffer;
+
+impl io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        LOGS.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn debug_logs_never_show_mcp_credentials() {
+    // Global, because the reader threads log too.
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(|| LogBuffer)
+        .init();
+    let secret = |key: &str, value: &str| BTreeMap::from([(key.to_owned(), value.to_owned())]);
+    let servers = [
+        McpServerConfig::Http {
+            name: "web".into(),
+            url: "http://localhost".into(),
+            headers: secret("Authorization", "marker-header"),
+        },
+        McpServerConfig::Stdio {
+            name: "local".into(),
+            command: "true".into(),
+            args: Vec::new(),
+            env: secret("TOKEN", "marker-env"),
+        },
+    ];
+    for_each_provider_with_mcp(&servers, &[], &[], |_, _, session, _events| {
+        session.close().unwrap();
+    });
+    let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+    for target in ["minah.pi", "minah.acp", "minah.claude", "minah.codex"] {
+        assert!(logs.contains(target), "{target} logged nothing");
+    }
+    for marker in ["marker-header", "marker-env"] {
+        let leaks: Vec<_> = logs.lines().filter(|l| l.contains(marker)).collect();
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
 }

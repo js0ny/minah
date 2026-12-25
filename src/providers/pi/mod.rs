@@ -248,9 +248,10 @@ impl HarnessProvider for PiProvider {
 
         debug!(
             target: "minah.pi",
-            "spawning {} {:?} in {}",
+            "spawning {} with options {:?} and {} MCP servers in {}",
             self.binary.display(),
-            args,
+            process::option_names(&args),
+            spec.mcp_servers.len(),
             spec.cwd.display()
         );
 
