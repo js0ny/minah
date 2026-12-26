@@ -18,7 +18,7 @@ use crate::contract::{
 };
 use crate::error::HarnessError;
 use crate::provider::HarnessSession;
-use crate::providers::pi::history::{parse_pi_usage, stop_reason_to_turn_status};
+use crate::providers::pi::history::{accumulate_usage, parse_pi_usage, stop_reason_to_turn_status};
 use crate::providers::process::{EventSink, refuse_writes, terminate_process_group};
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,7 +32,10 @@ pub struct PiRpcTranslator {
     active_text_item: Option<ItemId>,
     active_reasoning_item: Option<ItemId>,
     open_tools: HashSet<String>,
-    last_usage: Option<Usage>,
+    /// Usage reported for the current pi LLM step (`message_end` and `turn_end` carry the same
+    /// message, so replacing here avoids double-counting before folding into `turn_usage`).
+    step_usage: Option<Usage>,
+    turn_usage: Option<Usage>,
     last_stop_reason: Option<String>,
     config: SessionConfig,
     context_window: Option<u64>,
@@ -47,7 +50,8 @@ impl PiRpcTranslator {
             active_text_item: None,
             active_reasoning_item: None,
             open_tools: HashSet::new(),
-            last_usage: None,
+            step_usage: None,
+            turn_usage: None,
             last_stop_reason: None,
             config: initial_config,
             context_window: None,
@@ -59,10 +63,29 @@ impl PiRpcTranslator {
         self.context_window = window;
     }
 
+    fn commit_step_usage(&mut self) {
+        if let Some(step) = self.step_usage.take() {
+            self.turn_usage = Some(accumulate_usage(self.turn_usage.take(), step));
+        }
+    }
+
     fn take_usage(&mut self) -> Option<Usage> {
-        let mut usage = self.last_usage.take().unwrap_or_default();
+        self.commit_step_usage();
+        let mut usage = self.turn_usage.take().unwrap_or_default();
         usage.context_window = self.context_window;
         (usage != Usage::default()).then_some(usage)
+    }
+
+    fn finish_active_turn(&mut self, out: &mut Vec<HarnessEvent>) {
+        if let Some(tid) = self.active_turn_id.take() {
+            self.flush_open_items(&tid, out);
+            out.push(HarnessEvent::TurnFinished {
+                turn_id: tid,
+                status: stop_reason_to_turn_status(self.last_stop_reason.as_deref()),
+                usage: self.take_usage(),
+            });
+            self.last_stop_reason = None;
+        }
     }
 
     pub fn set_pending_turn_id(&mut self, turn_id: TurnId) {
@@ -140,46 +163,39 @@ impl PiRpcTranslator {
                 });
             }
             "agent_end" => {
-                if let Some(tid) = self.active_turn_id.take() {
-                    self.flush_open_items(&tid, &mut out);
-                    out.push(HarnessEvent::TurnFinished {
-                        turn_id: tid,
-                        status: stop_reason_to_turn_status(self.last_stop_reason.as_deref()),
-                        usage: self.take_usage(),
-                    });
-                    self.last_stop_reason = None;
-                }
+                self.finish_active_turn(&mut out);
             }
             // `agent_end` may still be followed by a retry, a compaction or queued input.
             "agent_settled" => {
+                self.finish_active_turn(&mut out);
                 self.run_active = false;
                 out.push(HarnessEvent::SessionStateChanged {
                     state: SessionState::Idle,
                 });
             }
+            // Pi emits `turn_start`/`turn_end` around every LLM tool-calling step inside one
+            // `agent_start`..`agent_end` run; keep them under one minah turn to match cold history
+            // and the other providers.
             "turn_start" => {
-                let tid = self.next_turn_id();
+                if self.active_turn_id.is_none() {
+                    let tid = self.next_turn_id();
+                    self.active_turn_id = Some(tid.clone());
+                    out.push(HarnessEvent::TurnStarted { turn_id: tid });
+                }
                 self.run_active = true;
-                self.active_turn_id = Some(tid.clone());
-                out.push(HarnessEvent::TurnStarted { turn_id: tid });
             }
             "turn_end" => {
                 if let Some(msg) = frame.get("message") {
                     if let Some(usage) = msg.get("usage").and_then(parse_pi_usage) {
-                        self.last_usage = Some(usage);
+                        self.step_usage = Some(usage);
                     }
                     if let Some(reason) = msg.get("stopReason").and_then(Value::as_str) {
                         self.last_stop_reason = Some(reason.to_owned());
                     }
                 }
-                if let Some(tid) = self.active_turn_id.take() {
+                self.commit_step_usage();
+                if let Some(tid) = self.active_turn_id.clone() {
                     self.flush_open_items(&tid, &mut out);
-                    out.push(HarnessEvent::TurnFinished {
-                        turn_id: tid,
-                        status: stop_reason_to_turn_status(self.last_stop_reason.as_deref()),
-                        usage: self.take_usage(),
-                    });
-                    self.last_stop_reason = None;
                 }
             }
             "message_start" => {
@@ -220,7 +236,7 @@ impl PiRpcTranslator {
             "message_end" => {
                 if let Some(msg) = frame.get("message") {
                     if let Some(usage) = msg.get("usage").and_then(parse_pi_usage) {
-                        self.last_usage = Some(usage);
+                        self.step_usage = Some(usage);
                     }
                     if let Some(reason) = msg.get("stopReason").and_then(Value::as_str) {
                         self.last_stop_reason = Some(reason.to_owned());
@@ -1328,18 +1344,57 @@ mod tests {
             &json!({ "id": "m1", "contextWindow": 272000 }),
         ));
         tr.set_pending_turn_id(TurnId::new("t1"));
+        tr.translate_frame(&json!({ "type": "agent_start" }));
         tr.translate_frame(&json!({ "type": "turn_start" }));
-        let events = tr.translate_frame(&json!({ "type": "turn_end", "message": {
+        // Same message on `message_end` and `turn_end` must only be counted once.
+        let step1_msg = json!({
+            "role": "assistant", "stopReason": "toolUse",
+            "usage": { "input": 20, "output": 5, "cacheRead": 100, "cacheWrite": 10, "totalTokens": 135, "cost": { "total": 0.004 } }
+        });
+        tr.translate_frame(&json!({ "type": "message_end", "message": step1_msg }));
+        let mid = tr.translate_frame(&json!({ "type": "turn_end", "message": step1_msg }));
+        assert!(
+            !mid.iter()
+                .any(|e| matches!(e, HarnessEvent::TurnFinished { .. })),
+            "tool round turn_end must not finish the minah turn early: {mid:?}"
+        );
+
+        let step2_start = tr.translate_frame(&json!({ "type": "turn_start" }));
+        assert!(
+            !step2_start
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::TurnStarted { .. })),
+            "second tool round must reuse the active turn: {step2_start:?}"
+        );
+        let step2_msg = json!({
             "role": "assistant", "stopReason": "stop",
-            "usage": { "input": 20, "output": 5, "cacheRead": 100, "cacheWrite": 10, "totalTokens": 135 } } }));
+            "usage": { "input": 30, "output": 15, "cacheRead": 120, "cacheWrite": 0, "totalTokens": 165, "cost": { "total": 0.006 } }
+        });
+        tr.translate_frame(&json!({ "type": "message_end", "message": step2_msg }));
+        tr.translate_frame(&json!({ "type": "turn_end", "message": step2_msg }));
+        let events = tr.translate_frame(&json!({ "type": "agent_end" }));
         let usage = events
             .iter()
             .find_map(|e| match e {
-                HarnessEvent::TurnFinished { usage, .. } => usage.clone(),
+                HarnessEvent::TurnFinished {
+                    turn_id,
+                    status,
+                    usage,
+                } => {
+                    assert_eq!(turn_id.as_str(), "t1");
+                    assert_eq!(*status, TurnStatus::Completed);
+                    usage.clone()
+                }
                 _ => None,
             })
             .unwrap();
-        assert_eq!(usage.context_tokens, Some(135));
+        assert_eq!(usage.input_tokens, Some(50));
+        assert_eq!(usage.output_tokens, Some(20));
+        assert_eq!(usage.cache_read_tokens, Some(220));
+        assert_eq!(usage.cache_write_tokens, Some(10));
+        assert_eq!(usage.total_tokens, Some(300));
+        assert!((usage.cost_usd.unwrap() - 0.010).abs() < 1e-9);
+        assert_eq!(usage.context_tokens, Some(165));
         assert_eq!(usage.context_window, Some(272000));
     }
 
@@ -1372,32 +1427,29 @@ mod tests {
         assert_eq!(tr.reserve_turn_id(), (first.clone(), false));
         assert_eq!(
             play(&mut tr, &["agent_start", "turn_start", "turn_end"]),
-            [
-                "Running".to_owned(),
-                format!("started {first}"),
-                format!("finished {first}")
-            ]
+            ["Running".to_owned(), format!("started {first}")]
         );
 
         let (later, reserved) = tr.reserve_turn_id();
         assert!(reserved);
-        let rest = play(
+        // Second tool round finishes the same turn at `agent_end`; a follow-up run before
+        // `agent_settled` opens its own turn without taking `later` or emitting `Idle`.
+        let same_run = play(&mut tr, &["turn_start", "turn_end", "agent_end"]);
+        assert_eq!(same_run, [format!("finished {first}")]);
+
+        let follow_up = play(
             &mut tr,
-            &[
-                "turn_start",
-                "turn_end",
-                "agent_end",
-                "agent_start",
-                "turn_start",
-                "turn_end",
-                "agent_end",
-            ],
+            &["agent_start", "turn_start", "turn_end", "agent_end"],
         );
+        assert_eq!(follow_up.len(), 3, "{follow_up:?}");
+        assert_eq!(follow_up[0], "Running");
+        assert!(follow_up[1].starts_with("started "), "{follow_up:?}");
+        assert!(follow_up[2].starts_with("finished "), "{follow_up:?}");
         assert!(
-            !rest
+            !follow_up
                 .iter()
-                .any(|e| e == "Idle" || e.contains(later.as_str())),
-            "{rest:?}"
+                .any(|e| e == "Idle" || e.contains(later.as_str()) || e.contains(first.as_str())),
+            "{follow_up:?}"
         );
         assert_eq!(play(&mut tr, &["agent_settled"]), ["Idle"]);
         assert_eq!(play(&mut tr, &["turn_start"]), [format!("started {later}")]);

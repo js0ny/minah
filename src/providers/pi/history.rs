@@ -575,7 +575,7 @@ pub fn parse_pi_usage(value: &Value) -> Option<Usage> {
     })
 }
 
-fn accumulate_usage(prev: Option<Usage>, next: Usage) -> Usage {
+pub(crate) fn accumulate_usage(prev: Option<Usage>, next: Usage) -> Usage {
     let Some(p) = prev else {
         return next;
     };
