@@ -70,6 +70,10 @@ This document defines the cross-harness behavioural contract that consumers of `
 | `session.list` | Optional | — | `supports_session_listing` | E | Y | E | D | Pi/Claude scan local session directories; ACP depends on agent |
 | `session.resume` | Optional | — | `supports_resume` | Y | Y | Y | D | Resumes an existing session; ACP suppresses in-band history replay |
 | `session.resume_preserves_id` | Core | `session.resume` | — | Y | Y | Y | Y | `SessionReady.session_id` matches the resumed session ID |
+| `session.fork` | Optional | `session.open` | `supports_fork` | Y | Y | Y | D | Open a separate session at the source's latest tip |
+| `session.fork_at_turn` | Optional | `session.fork` | `supports_fork_at_turn` | N | Y | N | N | Include the specified turn but omit later turns |
+| `session.fork_distinct_id` | Core | `session.fork` | — | Y | Y | Y | Y | Report the new ID and leave the source session unchanged |
+| `session.fork_exclusive_with_resume` | Core | `session.open` | — | Y | Y | Y | Y | Setting both sources fails with `InvalidArgument` |
 | `session.history` | Optional | — | `supports_history_read` | E | Y | E | P | Antigravity reads transcripts without branch or window metadata |
 | `session.history_active_branch` | Optional | `session.history` | *(matrix-only)* | E | N | E | N | Follows `parentId`/`parentUuid` to exclude abandoned branches |
 
@@ -153,6 +157,31 @@ Offline conformance tests live in `tests/conformance.rs` and exercise all four p
 - **MUST** report the resumed `SessionId` in `SessionReady` when opened with `SessionSpec.resume`.
 - **MUST** suppress in-band history replay flooding on ACP during `session/load`.
 - **Tests**: `session_resume_preserves_id`
+
+### `session.fork` *(Optional; requires `session.open`)*
+- **MUST** use the provider's native fork when `SessionSpec.fork_from` is set. With no `at_turn_id`, the fork starts at the source's latest tip. An unsupported request **MUST** return `Unsupported` without opening a different kind of session.
+- **MUST NOT** replay copied conversation items into the live event stream on open. Context usage, when reported, remains available.
+- For ACP, use `probe().capabilities` for discovery. Before probing, the provider does not assume fork is supported; each live connection negotiates support independently at `initialize`.
+- In `minah stdio`, pass `--fork-from <session-id>` in place of `--resume`, optionally followed by `--fork-at-turn <turn-id>`. JSONL commands after open are unchanged.
+- Pi's native CLI fork requires session persistence (`--no-session` cannot be combined with it).
+- **Tests**: `session_fork_distinct_id`, `session_fork_acp_capability_negotiation`
+
+### `session.fork_at_turn` *(Optional; requires `session.fork`)*
+- **MUST** interpret `at_turn_id` as the last source turn to include (inclusive). When the capability is false, **MUST** return `Unsupported`, never silently fork at the tip.
+- Codex passes its native turn ID to `thread/fork` as `lastTurnId`; both live and cold-history events expose that ID.
+- Pi's live IDs are generated UUIDs and its cold-history IDs are sequential. Pi RPC's `fork` takes a *user-message entry ID* and branches before that message, not after an arbitrary model/tool turn. It cannot express the inclusive turn cut reliably.
+- Claude Code's `--resume-session-at` takes a persisted message UUID. Neither live IDs (generated UUIDs) nor cold-history IDs (sequential) identify the last persisted message of a turn.
+- ACP's `fork: {}` does not negotiate a mapping from `TurnId` to a native fork cursor. Antigravity 1.6.3 accepted an unknown draft `cursorId` without rejecting it, so sending an ID there would not guarantee a cut.
+- **Tests**: `session_fork_at_turn`
+
+### `session.fork_distinct_id` *(Requires `session.fork`)*
+- **MUST** report the new ID in `SessionReady.session_id` and on the session handle. It **MUST** differ from `fork_from.session_id`.
+- **MUST NOT** modify the source session when forking.
+- **Tests**: `session_fork_distinct_id`, `session_fork_rejects_reused_id`
+
+### `session.fork_exclusive_with_resume` *(Requires `session.open`)*
+- **MUST** reject `SessionSpec` with both `resume` and `fork_from` set as `InvalidArgument`, before starting a provider process or checking feature support.
+- **Tests**: `session_fork_exclusive_with_resume`
 
 ### `turn.submit`
 - **MUST** return a `TurnReceipt` whose `turn_id()` (when `Some`) matches the `TurnStarted` and `TurnFinished` events emitted for that input.

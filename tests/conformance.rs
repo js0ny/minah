@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Mutex;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -13,6 +15,7 @@ use minah::providers::claude::{ClaudeConfig, ClaudeProvider};
 use minah::providers::codex::{CodexConfig, CodexProvider};
 use minah::providers::pi::PiProvider;
 use minah::*;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 
 /// A checked-in file, as one written here could still be open for writing in a child that another
@@ -49,6 +52,7 @@ fn open_with(
         .open_session(SessionSpec {
             cwd: cwd.to_path_buf(),
             resume,
+            fork_from: None,
             model: None,
             mode: None,
             mcp_servers: mcp_servers.to_vec(),
@@ -219,6 +223,281 @@ fn session_resume_preserves_id() {
         }
         resumed.close().unwrap();
     }
+}
+
+fn fork_spec(cwd: &Path, id: SessionId, at_turn_id: Option<TurnId>) -> SessionSpec {
+    SessionSpec {
+        cwd: cwd.to_path_buf(),
+        resume: None,
+        fork_from: Some(ForkSource {
+            session_id: id,
+            at_turn_id,
+        }),
+        model: None,
+        mode: None,
+        mcp_servers: Vec::new(),
+        provider_opts: Value::Null,
+        env: BTreeMap::from([
+            ("RECORD_WIRE".into(), "1".into()),
+            ("SETTLE".into(), "1".into()),
+        ]),
+        env_remove: Vec::new(),
+    }
+}
+
+fn wire_frames(cwd: &Path) -> Vec<Value> {
+    fs::read_to_string(cwd.join("wire.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn wire_params(cwd: &Path, method: &str) -> Value {
+    wire_frames(cwd)
+        .into_iter()
+        .find(|frame| frame["method"] == method)
+        .unwrap_or_else(|| panic!("no {method} request"))["params"]
+        .clone()
+}
+
+#[test]
+fn session_fork_exclusive_with_resume() {
+    for provider in providers(Path::new(FAKE_AGENT)) {
+        let cwd = tempdir().unwrap();
+        let mut spec = fork_spec(cwd.path(), "source".into(), Some("turn".into()));
+        spec.resume = Some("resume".into());
+        spec.provider_opts = json!("invalid provider options");
+        assert!(
+            matches!(provider.open_session(spec), Err(HarnessError::InvalidArgument(message))
+                if message.contains("mutually exclusive")),
+            "{}",
+            provider.id()
+        );
+        assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn session_fork_distinct_id() {
+    for provider in providers(Path::new(FAKE_AGENT)) {
+        let who = provider.id().as_str();
+        let cwd = tempdir().unwrap();
+        let (source, events) = open_with(provider.as_ref(), cwd.path(), None, &[], &[], &[]);
+        drain_until_idle(who, &events);
+        let source_id = source.session_id().clone();
+        source.close().unwrap();
+
+        let (forked, events) = provider
+            .open_session(fork_spec(cwd.path(), source_id.clone(), None))
+            .unwrap_or_else(|err| panic!("{who}: {err}"));
+        let startup = drain_until_idle(who, &events);
+        let [
+            HarnessEvent::SessionReady {
+                session_id, config, ..
+            },
+            HarnessEvent::SessionStateChanged {
+                state: SessionState::Idle,
+            },
+        ] = startup.as_slice()
+        else {
+            panic!("{who}: unexpected events before Idle: {startup:?}");
+        };
+        assert_ne!(session_id, &source_id, "{who}");
+        assert_eq!(forked.session_id(), session_id, "{who}");
+        let args = fs::read_to_string(cwd.path().join("args.txt")).unwrap();
+        let args: Vec<_> = args.lines().collect();
+        match who {
+            "pi" => {
+                assert!(args.windows(2).any(|a| a == ["--fork", source_id.as_str()]));
+                assert!(!args.contains(&"--session"));
+                assert_eq!(session_id.as_str(), "s-forked");
+            }
+            "claude" => {
+                assert!(
+                    args.windows(2)
+                        .any(|a| a == ["--resume", source_id.as_str()])
+                );
+                assert!(args.contains(&"--fork-session"));
+                assert!(
+                    args.windows(2)
+                        .any(|a| a == ["--session-id", session_id.as_str()])
+                );
+            }
+            "codex" | "acp" => {
+                if who == "codex" {
+                    let params = wire_params(cwd.path(), "thread/fork");
+                    assert_eq!(params["threadId"], source_id.as_str());
+                    assert_eq!(params["excludeTurns"], true);
+                    assert!(params.get("lastTurnId").is_none());
+                } else {
+                    assert_eq!(
+                        wire_params(cwd.path(), "session/fork"),
+                        json!({"sessionId": source_id, "cwd": cwd.path(), "mcpServers": []})
+                    );
+                }
+                assert_eq!(session_id.as_str(), "s-forked");
+                assert_eq!(config.model.as_deref(), Some("fork-model"));
+                assert_eq!(
+                    Some(events.recv_timeout(Duration::from_secs(2)).unwrap()),
+                    HarnessEvent::context_usage(Some(42), Some(200))
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        forked.send_turn(normal_input("continue the fork")).unwrap();
+        drain_until_idle(who, &events);
+        if who == "acp" {
+            assert_eq!(
+                wire_params(cwd.path(), "session/prompt")["sessionId"],
+                session_id.as_str()
+            );
+        } else if who == "codex" {
+            assert_eq!(
+                wire_params(cwd.path(), "turn/start")["threadId"],
+                session_id.as_str()
+            );
+        }
+        forked.close().unwrap();
+    }
+}
+
+#[test]
+fn session_fork_rejects_reused_id() {
+    for provider in providers(Path::new(FAKE_AGENT)) {
+        if provider.id().as_str() == "claude" {
+            continue;
+        }
+        let cwd = tempdir().unwrap();
+        let mut spec = fork_spec(cwd.path(), "s".into(), None);
+        spec.env.insert("FORK_REUSES_ID".into(), "1".into());
+        assert!(
+            matches!(provider.open_session(spec), Err(HarnessError::Protocol(message))
+                if message.contains("source session ID")),
+            "{}",
+            provider.id()
+        );
+    }
+}
+
+#[test]
+fn session_fork_at_turn() {
+    for provider in providers(Path::new(FAKE_AGENT)) {
+        let who = provider.id().as_str();
+        let cwd = tempdir().unwrap();
+        let caps = provider.capabilities();
+        if !caps.supports_fork_at_turn {
+            assert_ne!(who, "codex");
+            let spec = fork_spec(cwd.path(), "s".into(), Some("turn".into()));
+            assert!(
+                matches!(
+                    provider.open_session(spec),
+                    Err(HarnessError::Unsupported(_))
+                ),
+                "{who}"
+            );
+            assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 0);
+            continue;
+        }
+
+        assert!(caps.supports_fork);
+        let (source, events) = open_with(
+            provider.as_ref(),
+            cwd.path(),
+            None,
+            &[],
+            &[("SETTLE", "1")],
+            &[],
+        );
+        drain_until_idle(who, &events);
+        let turn = source.send_turn(normal_input("stop here")).unwrap();
+        drain_until_idle(who, &events);
+        let source_id = source.session_id().clone();
+        source.close().unwrap();
+
+        let turn_id = turn.turn_id().unwrap();
+        let spec = fork_spec(cwd.path(), source_id.clone(), Some(turn_id.clone()));
+        let (forked, events) = provider.open_session(spec).unwrap();
+        drain_until_idle(who, &events);
+        assert_ne!(forked.session_id(), &source_id);
+        let params = wire_params(cwd.path(), "thread/fork");
+        assert_eq!(params["threadId"], source_id.as_str());
+        assert_eq!(params["lastTurnId"], turn_id.as_str());
+        assert_eq!(params["excludeTurns"], true);
+        forked.close().unwrap();
+    }
+}
+
+#[test]
+fn session_fork_acp_capability_negotiation() {
+    for (arg, advertised) in [("--acp-probe", true), ("--acp-no-fork", false)] {
+        let provider = AcpProvider::new(AcpProviderConfig {
+            provider_id: "acp".into(),
+            binary: FAKE_AGENT.into(),
+            base_args: vec![arg.into()],
+        });
+        let status = provider.probe().unwrap();
+        assert!(status.available);
+        assert_eq!(status.capabilities.supports_fork, advertised);
+        assert_eq!(provider.capabilities().supports_fork, advertised);
+        assert!(!status.capabilities.supports_fork_at_turn);
+
+        let cwd = tempdir().unwrap();
+        let result = provider.open_session(fork_spec(cwd.path(), "s".into(), None));
+        if advertised {
+            let (session, events) = result.unwrap();
+            drain_until_idle("acp", &events);
+            session.close().unwrap();
+            assert_eq!(wire_params(cwd.path(), "session/fork")["sessionId"], "s");
+        } else {
+            assert!(matches!(result, Err(HarnessError::Unsupported(_))));
+            let frames = wire_frames(cwd.path());
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["method"], "initialize");
+        }
+    }
+}
+
+#[test]
+fn session_fork_stdio_flags() {
+    let cwd = tempdir().unwrap();
+    symlink(FAKE_AGENT, cwd.path().join("codex")).unwrap();
+    let inherited_path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        [cwd.path().to_path_buf()]
+            .into_iter()
+            .chain(std::env::split_paths(&inherited_path)),
+    )
+    .unwrap();
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_minah"));
+    cli.args(["stdio", "--provider", "codex"])
+        .current_dir(cwd.path())
+        .env("PATH", path)
+        .env("RECORD_WIRE", "1");
+    let output = cli
+        .args(["--fork-from", "s", "--fork-at-turn", "t"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|line| matches!(
+            serde_json::from_str::<StdioEnvelope>(line),
+            Ok(StdioEnvelope::Event { event: HarnessEvent::SessionReady { session_id, .. } })
+                if session_id.as_str() == "s-forked"
+        )),
+        "{stdout}"
+    );
+    assert_eq!(wire_params(cwd.path(), "thread/fork")["lastTurnId"], "t");
+
+    let output = cli.args(["--resume", "s"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
 }
 
 #[test]

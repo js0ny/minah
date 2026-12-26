@@ -17,6 +17,7 @@ use crate::contract::{
 };
 use crate::error::HarnessError;
 use crate::provider::HarnessSession;
+use crate::providers::acp::capabilities_from_initialize;
 use crate::providers::acp::protocol::{
     AcpTranslator, build_acp_elicitation_response, build_acp_mcp_servers,
     build_acp_permission_response, build_acp_prompt_blocks, parse_acp_session_response,
@@ -80,7 +81,9 @@ impl AcpSession {
         let translator = Arc::new(Mutex::new(AcpTranslator::new(Default::default())));
         let closed = Arc::new(AtomicBool::new(false));
         let events_tx = EventSink::new(events_tx);
-        let suppressing_history_replay = Arc::new(AtomicBool::new(spec.resume.is_some()));
+        let suppressing_history_replay = Arc::new(AtomicBool::new(
+            spec.resume.is_some() || spec.fork_from.is_some(),
+        ));
 
         let reader_handle = spawn_reader(
             stdout,
@@ -98,7 +101,7 @@ impl AcpSession {
 
         let mut session = Self {
             stdin: stdin_shared,
-            session_id: SessionId::new("pending"),
+            session_id: SessionId::new(""),
             child: Mutex::new(Some(child)),
             pending_rpc,
             pending_interactions,
@@ -110,7 +113,7 @@ impl AcpSession {
             reader_handle: Mutex::new(Some(reader_handle)),
         };
 
-        let _init_result = session.call_rpc(
+        let init_result = session.call_rpc(
             "initialize",
             json!({
                 "protocolVersion": 1,
@@ -126,29 +129,26 @@ impl AcpSession {
             }),
         )?;
 
-        let mcp_servers = build_acp_mcp_servers(&spec.mcp_servers);
-        let session_result = if let Some(resume_id) = &spec.resume {
-            let res = session.call_rpc(
-                "session/load",
-                json!({
-                    "sessionId": resume_id.as_str(),
-                    "cwd": spec.cwd.to_string_lossy(),
-                    "mcpServers": mcp_servers,
-                }),
-            );
-            // ACP replays the entire conversation via `session/update` before `session/load` returns;
-            // re-enable normal live translation once loading completes.
-            suppressing_history_replay.store(false, Ordering::Release);
-            res?
+        let mut params = json!({
+            "cwd": spec.cwd.to_string_lossy(),
+            "mcpServers": build_acp_mcp_servers(&spec.mcp_servers),
+        });
+        let method = if let Some(fork) = &spec.fork_from {
+            spec.validate_fork_support(&capabilities_from_initialize(&init_result, false))?;
+            params["sessionId"] = json!(fork.session_id);
+            "session/fork"
+        } else if let Some(resume_id) = &spec.resume {
+            params["sessionId"] = json!(resume_id);
+            "session/load"
         } else {
-            session.call_rpc(
-                "session/new",
-                json!({
-                    "cwd": spec.cwd.to_string_lossy(),
-                    "mcpServers": mcp_servers,
-                }),
-            )?
+            "session/new"
         };
+        let session_result = session.call_rpc(method, params)?;
+        // Load or fork may send historical session/update frames before the response.
+        suppressing_history_replay.store(false, Ordering::Release);
+        if let Some(fork) = &spec.fork_from {
+            fork.validate_result(session_result.get("sessionId").and_then(Value::as_str))?;
+        }
 
         let (mut session_id, config, commands) = parse_acp_session_response(&session_result);
         if let Some(resume_id) = &spec.resume
@@ -481,7 +481,7 @@ impl AcpSession {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        if announce {
+        if announce && !self.session_id.as_str().is_empty() {
             self.announce_close();
         }
         if let Ok(mut child_guard) = self.child.lock()
@@ -648,8 +648,7 @@ fn spawn_reader(stdout: ChildStdout, state: ReaderState) -> JoinHandle<()> {
                 if suppressing_history_replay.load(Ordering::Acquire)
                     && is_history_replay_notification(method, &params)
                 {
-                    // Load may report the resumed context's size before `SessionReady`; keep
-                    // it so it is announced right after.
+                    // Preserve context usage from replay and announce it after `SessionReady`.
                     if let Some(update) = params.get("update")
                         && update.get("sessionUpdate").and_then(Value::as_str)
                             == Some("usage_update")
@@ -786,7 +785,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suppresses_only_conversation_replay_updates_during_session_load() {
+    fn suppresses_only_conversation_replay_updates_during_load_or_fork() {
         let replay = json!({
             "update": { "sessionUpdate": "agent_message_chunk", "content": { "text": "old" } }
         });

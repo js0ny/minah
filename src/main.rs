@@ -17,8 +17,8 @@ use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
 
 use minah::{
-    HarnessError, ProviderId, SessionFilter, SessionId, SessionSpec, StdioCommand, StdioEnvelope,
-    default_registry,
+    ForkSource, HarnessError, ProviderId, SessionFilter, SessionId, SessionSpec, StdioCommand,
+    StdioEnvelope, TurnId, default_registry,
 };
 
 #[derive(Debug, Parser)]
@@ -64,6 +64,16 @@ enum Commands {
 
         #[arg(long = "resume", help = "Existing session id to resume")]
         resume: Option<String>,
+
+        #[arg(long, conflicts_with = "resume", help = "Existing session id to fork")]
+        fork_from: Option<String>,
+
+        #[arg(
+            long,
+            requires = "fork_from",
+            help = "Last turn id to include in the fork"
+        )]
+        fork_at_turn: Option<String>,
 
         #[arg(long = "model", help = "Model identifier")]
         model: Option<String>,
@@ -351,6 +361,8 @@ fn run(cli: Cli, suppress_all: bool) -> Result<(), HarnessError> {
             provider,
             cwd,
             resume,
+            fork_from,
+            fork_at_turn,
             model,
             mode,
             provider_opts,
@@ -402,6 +414,10 @@ fn run(cli: Cli, suppress_all: bool) -> Result<(), HarnessError> {
             let spec = SessionSpec {
                 cwd,
                 resume: resume.map(SessionId::new),
+                fork_from: fork_from.map(|id| ForkSource {
+                    session_id: SessionId::new(id),
+                    at_turn_id: fork_at_turn.map(TurnId::new),
+                }),
                 model,
                 mode,
                 mcp_servers: Vec::new(),

@@ -8,20 +8,35 @@
 # QUICK        complete a codex turn along with the response that starts it
 # INTERRUPT    complete an active turn as cancelled when an interrupt arrives
 # SETTLE       emit a full turn completion and idle settlement sequence on every prompt
-env > env.txt
-echo $$ > agent.pid
-[ -n "$IGNORE_TERM" ] && trap '' TERM
-# The tool inherits our stdin, so after a crash writes to it still succeed.
-exec 3<&0
-sleep 300 </dev/null >/dev/null 2>&1 &
-echo $! > tool.pid
+# RECORD_WIRE records native arguments and request frames for explicit wire assertions.
+case "$1" in
+  --acp-probe|--acp-no-fork) ;;
+  *)
+    env > env.txt
+    echo $$ > agent.pid
+    [ -n "$IGNORE_TERM" ] && trap '' TERM
+    # The tool inherits our stdin, so after a crash writes to it still succeed.
+    exec 3<&0
+    sleep 300 </dev/null >/dev/null 2>&1 &
+    echo $! > tool.pid ;;
+esac
+
+[ -n "$RECORD_WIRE" ] && printf '%s\n' "$@" > args.txt
+forked_id=s-forked
+[ -n "$FORK_REUSES_ID" ] && forked_id=s
+pi_session_id=s
+for arg do
+  [ "$arg" = "--fork" ] && pi_session_id="$forked_id"
+done
 
 pi_active=
 claude_active=
 acp_prompt_id=
+codex_thread_id=s
 codex_turn_id=
 
 while IFS= read -r line; do
+  [ -n "$RECORD_WIRE" ] && printf '%s\n' "$line" >> wire.jsonl
   id=$(printf '%s' "$line" | sed -n 's/.*"\(request_id\|id\)":"\{0,1\}\([^",}]*\)"\{0,1\}.*/\2/p')
   case "$line" in
     *'"type":"control_response"'*|*'"id":900'*) printf '%s\n' "$line" >> replies.txt; continue ;;
@@ -43,6 +58,20 @@ while IFS= read -r line; do
         *'"turn/steer"'*) printf '%s\n' "$line" >> steers.txt ;;
       esac
       case "$line" in
+        *'"method":"initialize"'*)
+          case "$1" in
+            --acp-no-fork) session_caps='{}' ;;
+            *) session_caps='{"fork":{}}' ;;
+          esac
+          echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"agentCapabilities":{"sessionCapabilities":'"$session_caps"'}}}' ;;
+        *'"session/fork"'*)
+          echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'"$forked_id"'","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed fork history"}}}}'
+          echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'"$forked_id"'","update":{"sessionUpdate":"usage_update","used":42,"size":200}}}'
+          echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"'"$forked_id"'","models":{"currentModelId":"fork-model"}}}' ;;
+        *'"thread/fork"'*)
+          codex_thread_id="$forked_id"
+          echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"'"$forked_id"'","tokenUsage":{"last":{"totalTokens":42},"modelContextWindow":200}}}'
+          echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"thread":{"id":"'"$forked_id"'"},"model":"fork-model"}}' ;;
         *'"session/prompt"'*) acp_prompt_id="$id" ;;
         *'"session/load"'*)
           echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed history"}}}}'
@@ -58,7 +87,7 @@ while IFS= read -r line; do
         *'"type":"steer"'*|*'"type":"follow_up"'*) disposition=queued ;;
         *) disposition=started ;;
       esac
-      echo '{"type":"response","id":"'"$id"'","success":true,"data":{"sessionId":"s","disposition":"'"$disposition"'"}}' ;;
+      echo '{"type":"response","id":"'"$id"'","success":true,"data":{"sessionId":"'"$pi_session_id"'","disposition":"'"$disposition"'"}}' ;;
   esac
   case "$line" in
     *'"turn/start"'*) codex_turn_id="u$id" ;;
@@ -76,8 +105,8 @@ while IFS= read -r line; do
   esac
   [ -n "$QUICK" ] && case "$line" in
     *'"turn/start"'*)
-      echo '{"method":"turn/started","params":{"threadId":"s","turn":{"id":"u'"$id"'"}}}'
-      echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"u'"$id"'","status":"completed"}}}'
+      echo '{"method":"turn/started","params":{"threadId":"'"$codex_thread_id"'","turn":{"id":"u'"$id"'"}}}'
+      echo '{"method":"turn/completed","params":{"threadId":"'"$codex_thread_id"'","turn":{"id":"u'"$id"'","status":"completed"}}}'
       codex_turn_id= ;;
   esac
   [ -n "$SETTLE" ] && case "$line" in
@@ -91,8 +120,8 @@ while IFS= read -r line; do
       echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn"}}'
       acp_prompt_id= ;;
     *'"turn/start"'*)
-      echo '{"method":"turn/started","params":{"threadId":"s","turn":{"id":"u'"$id"'"}}}'
-      echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"u'"$id"'","status":"completed"}}}'
+      echo '{"method":"turn/started","params":{"threadId":"'"$codex_thread_id"'","turn":{"id":"u'"$id"'"}}}'
+      echo '{"method":"turn/completed","params":{"threadId":"'"$codex_thread_id"'","turn":{"id":"u'"$id"'","status":"completed"}}}'
       codex_turn_id= ;;
     *'"type":"user"'*)
       echo '{"type":"result","subtype":"success","is_error":false}'
@@ -113,7 +142,7 @@ while IFS= read -r line; do
       fi ;;
     *'"turn/interrupt"'*)
       if [ -n "$codex_turn_id" ]; then
-        echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"'"$codex_turn_id"'","status":"interrupted"}}}'
+        echo '{"method":"turn/completed","params":{"threadId":"'"$codex_thread_id"'","turn":{"id":"'"$codex_turn_id"'","status":"interrupted"}}}'
         codex_turn_id=
       fi ;;
   esac

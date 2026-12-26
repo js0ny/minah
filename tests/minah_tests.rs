@@ -22,6 +22,40 @@ use minah::providers::pi::rpc::{
 };
 
 #[test]
+fn fork_contract_is_backwards_compatible() {
+    let old_spec = json!({"cwd": "/tmp", "resume": "old"});
+    let spec: SessionSpec = serde_json::from_value(old_spec).unwrap();
+    assert_eq!(spec.resume, Some("old".into()));
+    assert!(spec.fork_from.is_none());
+    assert!(
+        serde_json::to_value(spec)
+            .unwrap()
+            .get("fork_from")
+            .is_none()
+    );
+
+    let at_turn = json!({"session_id": "original", "at_turn_id": "last"});
+    let spec: SessionSpec =
+        serde_json::from_value(json!({"cwd": "/tmp", "fork_from": at_turn})).unwrap();
+    assert_eq!(
+        spec.fork_from.as_ref().unwrap().at_turn_id,
+        Some("last".into())
+    );
+    assert_eq!(serde_json::to_value(spec).unwrap()["fork_from"], at_turn);
+    let tip = json!({"session_id": "original"});
+    let fork: ForkSource = serde_json::from_value(tip.clone()).unwrap();
+    assert_eq!(serde_json::to_value(fork).unwrap(), tip);
+
+    let mut old_caps = serde_json::to_value(Capabilities::default()).unwrap();
+    let fields = old_caps.as_object_mut().unwrap();
+    fields.remove("supports_fork");
+    fields.remove("supports_fork_at_turn");
+    let caps: Capabilities = serde_json::from_value(old_caps).unwrap();
+    assert!(!caps.supports_fork);
+    assert!(!caps.supports_fork_at_turn);
+}
+
+#[test]
 fn contract_serde_round_trips() {
     let events = vec![
         HarnessEvent::SessionReady {

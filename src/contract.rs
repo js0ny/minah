@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::HarnessError;
+
 macro_rules! define_id {
     ($name:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -57,6 +59,10 @@ pub struct Capabilities {
     pub supports_session_listing: bool,
     pub supports_history_read: bool,
     pub supports_resume: bool,
+    #[serde(default)]
+    pub supports_fork: bool,
+    #[serde(default)]
+    pub supports_fork_at_turn: bool,
     pub supports_steer: bool,
     pub supports_follow_up: bool,
     pub supports_interrupt: bool,
@@ -164,11 +170,33 @@ pub enum McpServerConfig {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkSource {
+    pub session_id: SessionId,
+    /// Optional last turn ID to include in the fork (inclusive). `None` forks from the latest tip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_turn_id: Option<TurnId>,
+}
+
+impl ForkSource {
+    pub(crate) fn validate_result(&self, id: Option<&str>) -> Result<(), HarnessError> {
+        match id {
+            Some(id) if id == self.session_id.as_str() => Err(HarnessError::Protocol(
+                "fork returned the source session ID".into(),
+            )),
+            Some(id) if !id.is_empty() => Ok(()),
+            _ => Err(HarnessError::Protocol("fork returned no session ID".into())),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSpec {
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_from: Option<ForkSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,6 +211,30 @@ pub struct SessionSpec {
     /// Inherited variables the provider process must not see.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_remove: Vec<String>,
+}
+
+impl SessionSpec {
+    pub(crate) fn validate_fork_options(&self, supports_at_turn: bool) -> Result<(), HarnessError> {
+        if let Some(fork) = &self.fork_from {
+            if self.resume.is_some() {
+                return Err(HarnessError::InvalidArgument(
+                    "resume and fork_from are mutually exclusive".into(),
+                ));
+            }
+            if fork.at_turn_id.is_some() && !supports_at_turn {
+                return Err(HarnessError::Unsupported("session.fork_at_turn".into()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_fork_support(&self, caps: &Capabilities) -> Result<(), HarnessError> {
+        self.validate_fork_options(caps.supports_fork_at_turn)?;
+        if self.fork_from.is_some() && !caps.supports_fork {
+            return Err(HarnessError::Unsupported("session.fork".into()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

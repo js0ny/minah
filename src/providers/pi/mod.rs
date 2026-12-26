@@ -138,8 +138,9 @@ impl PiProvider {
             args.push(model.clone());
         }
         if let Some(resume) = &spec.resume {
-            args.push("--session".into());
-            args.push(resume.as_str().to_owned());
+            args.extend(["--session".into(), resume.to_string()]);
+        } else if let Some(fork) = &spec.fork_from {
+            args.extend(["--fork".into(), fork.session_id.to_string()]);
         }
         args.extend(opts.extra_args.iter().cloned());
         args
@@ -156,6 +157,8 @@ impl HarnessProvider for PiProvider {
             supports_session_listing: true,
             supports_history_read: true,
             supports_resume: true,
+            supports_fork: true,
+            supports_fork_at_turn: false,
             supports_steer: true,
             supports_follow_up: true,
             supports_interrupt: true,
@@ -242,7 +245,13 @@ impl HarnessProvider for PiProvider {
         &self,
         spec: SessionSpec,
     ) -> Result<(Box<dyn HarnessSession>, EventReceiver), HarnessError> {
+        spec.validate_fork_support(&self.capabilities())?;
         let opts = self.parse_launch_options(&spec)?;
+        if spec.fork_from.is_some() && opts.no_session {
+            return Err(HarnessError::InvalidArgument(
+                "Pi cannot combine --fork with --no-session".into(),
+            ));
+        }
         let resolved = self.effective_paths(Some(&opts));
         let args = self.build_command_args(&spec, &opts, &resolved);
 
@@ -275,7 +284,7 @@ impl HarnessProvider for PiProvider {
         })?;
 
         let (tx, rx) = mpsc::channel();
-        let session = PiSession::spawn(child, tx)?;
+        let session = PiSession::spawn_with_source(child, spec.fork_from.as_ref(), tx)?;
         Ok((Box::new(session), EventReceiver::new(rx)))
     }
 }

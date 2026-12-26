@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,7 @@ pub struct AcpLaunchOptions {
 pub struct AcpProvider {
     config: AcpProviderConfig,
     history_reader: Option<HistoryReaderFn>,
+    probed_fork: AtomicBool,
 }
 
 impl AcpProvider {
@@ -48,6 +50,7 @@ impl AcpProvider {
         Self {
             config,
             history_reader: None,
+            probed_fork: AtomicBool::new(false),
         }
     }
 
@@ -149,6 +152,8 @@ impl HarnessProvider for AcpProvider {
             supports_session_listing: true,
             supports_history_read: self.history_reader.is_some(),
             supports_resume: true,
+            supports_fork: self.probed_fork.load(Ordering::Relaxed),
+            supports_fork_at_turn: false,
             supports_steer: false,
             supports_follow_up: false,
             supports_interrupt: true,
@@ -186,6 +191,8 @@ impl HarnessProvider for AcpProvider {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
                 let caps = capabilities_from_initialize(&init, self.history_reader.is_some());
+                self.probed_fork
+                    .store(caps.supports_fork, Ordering::Relaxed);
                 Ok(ProviderStatus {
                     provider_id: self.config.provider_id.clone(),
                     available: true,
@@ -195,14 +202,17 @@ impl HarnessProvider for AcpProvider {
                     capabilities: caps,
                 })
             }
-            Err(err) => Ok(ProviderStatus {
-                provider_id: self.config.provider_id.clone(),
-                available: false,
-                version: None,
-                binary_path,
-                detail: Some(err.to_string()),
-                capabilities: self.capabilities(),
-            }),
+            Err(err) => {
+                self.probed_fork.store(false, Ordering::Relaxed);
+                Ok(ProviderStatus {
+                    provider_id: self.config.provider_id.clone(),
+                    available: false,
+                    version: None,
+                    binary_path,
+                    detail: Some(err.to_string()),
+                    capabilities: self.capabilities(),
+                })
+            }
         }
     }
 
@@ -307,6 +317,7 @@ impl HarnessProvider for AcpProvider {
         &self,
         spec: SessionSpec,
     ) -> Result<(Box<dyn HarnessSession>, EventReceiver), HarnessError> {
+        spec.validate_fork_options(self.capabilities().supports_fork_at_turn)?;
         let opts = if spec.provider_opts.is_null() {
             AcpLaunchOptions::default()
         } else {
@@ -350,7 +361,13 @@ impl HarnessProvider for AcpProvider {
 fn capabilities_from_initialize(init: &Value, has_history_reader: bool) -> Capabilities {
     let agent_caps = init.get("agentCapabilities");
     let prompt_caps = agent_caps.and_then(|c| c.get("promptCapabilities"));
-    let session_caps = agent_caps.and_then(|c| c.get("sessionCapabilities"));
+    let session_caps = agent_caps.and_then(|c| {
+        c.get("sessionCapabilities")
+            .or_else(|| c.get("session_capabilities"))
+    });
+    let supports_fork = session_caps
+        .and_then(|s| s.get("fork"))
+        .is_some_and(Value::is_object);
 
     Capabilities {
         supports_session_listing: session_caps.and_then(|s| s.get("list")).is_some(),
@@ -360,6 +377,8 @@ fn capabilities_from_initialize(init: &Value, has_history_reader: bool) -> Capab
             .and_then(Value::as_bool)
             .unwrap_or(false)
             || session_caps.and_then(|s| s.get("load")).is_some(),
+        supports_fork,
+        supports_fork_at_turn: false,
         supports_steer: false,
         supports_follow_up: false,
         supports_interrupt: true,
@@ -383,4 +402,24 @@ fn capabilities_from_initialize(init: &Value, has_history_reader: bool) -> Capab
 
 fn normalize_path_for_compare(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_advertised_fork_capability_object_enables_fork() {
+        for (caps, expected) in [
+            (json!({"sessionCapabilities": {"fork": {}}}), true),
+            (json!({"session_capabilities": {"fork": {}}}), true),
+            (json!({"sessionCapabilities": {"fork": null}}), false),
+            (json!({"sessionCapabilities": {"load": {}}}), false),
+        ] {
+            let init = json!({"agentCapabilities": caps});
+            let caps = capabilities_from_initialize(&init, false);
+            assert_eq!(caps.supports_fork, expected);
+            assert!(!caps.supports_fork_at_turn);
+        }
+    }
 }

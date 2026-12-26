@@ -46,7 +46,7 @@ pub struct CodexLaunchOptions {
     pub ephemeral: bool,
     /// Initial reasoning effort; change it later with `thinking_level`.
     pub effort: Option<String>,
-    /// Raw Codex config overrides passed as `thread/start` `config`.
+    /// Raw Codex config overrides passed as the thread request's `config`.
     pub config: Option<Value>,
 }
 
@@ -108,7 +108,7 @@ impl CodexProvider {
         self.connect(None, tx)
     }
 
-    /// `thread/start` or `thread/resume` parameters for a session spec.
+    /// `thread/start`, `thread/resume` or `thread/fork` parameters for a session spec.
     pub fn thread_params(spec: &SessionSpec, opts: &CodexLaunchOptions) -> (&'static str, Value) {
         let mut params = json!({ "cwd": spec.cwd });
         if let Some(model) = &spec.model {
@@ -126,6 +126,17 @@ impl CodexProvider {
         }
         if config.as_object().is_some_and(|c| !c.is_empty()) {
             params["config"] = config;
+        }
+        if let Some(fork) = &spec.fork_from {
+            params["threadId"] = json!(fork.session_id);
+            if let Some(turn) = &fork.at_turn_id {
+                params["lastTurnId"] = json!(turn);
+            }
+            params["excludeTurns"] = json!(true);
+            if opts.ephemeral {
+                params["ephemeral"] = json!(true);
+            }
+            return ("thread/fork", params);
         }
         match &spec.resume {
             Some(id) => {
@@ -154,6 +165,8 @@ impl HarnessProvider for CodexProvider {
             supports_session_listing: true,
             supports_history_read: true,
             supports_resume: true,
+            supports_fork: true,
+            supports_fork_at_turn: true,
             supports_steer: true,
             supports_follow_up: false,
             supports_interrupt: true,
@@ -281,6 +294,7 @@ impl HarnessProvider for CodexProvider {
         &self,
         spec: SessionSpec,
     ) -> Result<(Box<dyn HarnessSession>, EventReceiver), HarnessError> {
+        spec.validate_fork_support(&self.capabilities())?;
         let opts = if spec.provider_opts.is_null() {
             CodexLaunchOptions::default()
         } else {
@@ -314,9 +328,11 @@ impl HarnessProvider for CodexProvider {
             spec.mcp_servers.len()
         );
         let thread = conn.call(method, params, RPC_TIMEOUT)?;
-        let thread_id = thread
-            .pointer("/thread/id")
-            .and_then(Value::as_str)
+        let response_id = thread.pointer("/thread/id").and_then(Value::as_str);
+        if let Some(fork) = &spec.fork_from {
+            fork.validate_result(response_id)?;
+        }
+        let thread_id = response_id
             .ok_or_else(|| HarnessError::Protocol(format!("{method} returned no thread id")))?
             .to_owned();
 
@@ -347,6 +363,7 @@ mod tests {
         SessionSpec {
             cwd: PathBuf::from("/tmp/w"),
             resume: None,
+            fork_from: None,
             model: None,
             mode: None,
             mcp_servers: Vec::new(),
@@ -354,6 +371,40 @@ mod tests {
             env: Default::default(),
             env_remove: Vec::new(),
         }
+    }
+
+    #[test]
+    fn fork_params_keep_thread_overrides_and_skip_history_hydration() {
+        let spec = SessionSpec {
+            fork_from: Some(crate::contract::ForkSource {
+                session_id: "source".into(),
+                at_turn_id: Some("last".into()),
+            }),
+            model: Some("gpt-x".into()),
+            mode: Some(":read-only".into()),
+            ..spec()
+        };
+        let opts: CodexLaunchOptions = serde_json::from_value(json!({
+            "ephemeral": true,
+            "effort": "low",
+            "config": { "approval_policy": "never" },
+        }))
+        .unwrap();
+        let (method, params) = CodexProvider::thread_params(&spec, &opts);
+        assert_eq!(method, "thread/fork");
+        assert_eq!(
+            params,
+            json!({
+                "threadId": "source",
+                "lastTurnId": "last",
+                "excludeTurns": true,
+                "cwd": "/tmp/w",
+                "model": "gpt-x",
+                "permissions": ":read-only",
+                "ephemeral": true,
+                "config": {"approval_policy": "never", "model_reasoning_effort": "low"},
+            })
+        );
     }
 
     #[test]

@@ -200,7 +200,7 @@ pub fn parse_modes(profiles: Option<&Value>, collaboration: Option<&Value>) -> V
     modes
 }
 
-/// The permission profile a `thread/start` or `thread/resume` response settled on.
+/// The permission profile the thread response settled on.
 pub fn active_profile(thread_response: &Value) -> Option<String> {
     if let Some(id) = thread_response
         .get("activePermissionProfile")

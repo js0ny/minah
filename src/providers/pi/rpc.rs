@@ -11,7 +11,7 @@ use tracing::{trace, warn};
 use uuid::Uuid;
 
 use crate::contract::{
-    CommandDescriptor, ContentBlock, HarnessEvent, InteractionAnswer, InteractionId,
+    CommandDescriptor, ContentBlock, ForkSource, HarnessEvent, InteractionAnswer, InteractionId,
     InteractionKind, InteractionOption, InteractionRequest, InteractionResponse, ItemDelta, ItemId,
     ItemKind, ItemStatus, MessageRole, ModelInfo, NoticeLevel, SessionConfig, SessionConfigPatch,
     SessionId, SessionState, TurnId, TurnInput, TurnMode, TurnReceipt, TurnStatus, Usage,
@@ -901,7 +901,15 @@ pub struct PiSession {
 
 impl PiSession {
     pub fn spawn(
+        child: Child,
+        events_tx: mpsc::Sender<HarnessEvent>,
+    ) -> Result<Self, HarnessError> {
+        Self::spawn_with_source(child, None, events_tx)
+    }
+
+    pub(crate) fn spawn_with_source(
         mut child: Child,
+        fork: Option<&ForkSource>,
         events_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<Self, HarnessError> {
         let stdin = child
@@ -942,6 +950,9 @@ impl PiSession {
         };
 
         let state_resp = session.call_rpc("get_state", json!({}))?;
+        if let Some(fork) = fork {
+            fork.validate_result(state_resp.get("sessionId").and_then(Value::as_str))?;
+        }
         let commands = session
             .call_rpc("get_commands", json!({}))
             .map(|v| parse_pi_commands(&v))

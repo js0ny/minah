@@ -103,17 +103,21 @@ impl ClaudeProvider {
                 .unwrap_or_else(|| DEFAULT_PERMISSION_MODE.to_owned()),
         );
 
-        // A fresh id passed up front is known before the first turn and makes resume reliable.
-        let session_id = match &spec.resume {
-            Some(id) => {
-                args.extend(["--resume".to_owned(), id.to_string()]);
-                id.clone()
+        // Pin the new ID before the first turn; Claude's system/init is emitted on a prompt.
+        let session_id = if let Some(id) = &spec.resume {
+            args.extend(["--resume".to_owned(), id.to_string()]);
+            id.clone()
+        } else {
+            if let Some(fork) = &spec.fork_from {
+                args.extend([
+                    "--resume".to_owned(),
+                    fork.session_id.to_string(),
+                    "--fork-session".to_owned(),
+                ]);
             }
-            None => {
-                let id = SessionId::new(Uuid::new_v4().to_string());
-                args.extend(["--session-id".to_owned(), id.to_string()]);
-                id
-            }
+            let id = SessionId::new(Uuid::new_v4().to_string());
+            args.extend(["--session-id".to_owned(), id.to_string()]);
+            id
         };
         if let Some(model) = &spec.model {
             args.extend(["--model".to_owned(), model.clone()]);
@@ -142,6 +146,8 @@ impl HarnessProvider for ClaudeProvider {
             supports_session_listing: true,
             supports_history_read: true,
             supports_resume: true,
+            supports_fork: true,
+            supports_fork_at_turn: false,
             supports_steer: false,
             supports_follow_up: false,
             supports_interrupt: true,
@@ -208,6 +214,7 @@ impl HarnessProvider for ClaudeProvider {
         &self,
         spec: SessionSpec,
     ) -> Result<(Box<dyn HarnessSession>, EventReceiver), HarnessError> {
+        spec.validate_fork_support(&self.capabilities())?;
         let opts = if spec.provider_opts.is_null() {
             ClaudeLaunchOptions::default()
         } else {
@@ -253,6 +260,7 @@ mod tests {
         SessionSpec {
             cwd: PathBuf::from("/tmp"),
             resume: None,
+            fork_from: None,
             model: None,
             mode: None,
             mcp_servers: Vec::new(),
@@ -265,6 +273,26 @@ mod tests {
     fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         let at = args.iter().position(|a| a == flag)?;
         args.get(at + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn launch_pins_a_new_id_when_forking() {
+        let spec = SessionSpec {
+            fork_from: Some(crate::contract::ForkSource {
+                session_id: "12345678-1234-1234-1234-123456789abc".into(),
+                at_turn_id: None,
+            }),
+            ..spec()
+        };
+        let (args, session_id) = ClaudeProvider::build_command_args(&spec, &Default::default());
+        assert_ne!(session_id, spec.fork_from.as_ref().unwrap().session_id);
+        assert!(Uuid::parse_str(session_id.as_str()).is_ok());
+        assert_eq!(flag_value(&args, "--session-id"), Some(session_id.as_str()));
+        assert_eq!(
+            flag_value(&args, "--resume"),
+            Some("12345678-1234-1234-1234-123456789abc")
+        );
+        assert!(args.iter().any(|a| a == "--fork-session"));
     }
 
     #[test]

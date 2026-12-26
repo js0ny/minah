@@ -43,8 +43,7 @@ struct PendingCall {
 #[derive(Default)]
 struct ThreadSlot {
     translator: Option<CodexTranslator>,
-    /// `thread/resume` reports the thread's token usage around its response, before the
-    /// translator exists; kept so the resumed session still learns its context occupancy.
+    /// Resume and fork can report usage before a translator is attached.
     early_usage: Option<Value>,
 }
 
