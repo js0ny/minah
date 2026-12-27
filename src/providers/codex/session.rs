@@ -21,6 +21,7 @@ use crate::providers::codex::protocol::{
     rpc_error, rpc_error_message, rpc_notification, rpc_request, rpc_result, thinking_levels,
     translate_server_request,
 };
+use crate::providers::commands::{advertise_compact, parse_compact_command};
 use crate::providers::interaction::take_reply;
 use crate::providers::process::{EventSink, refuse_writes, shut_down};
 
@@ -263,7 +264,7 @@ pub struct CodexSession {
     config: Mutex<SessionConfig>,
     settings: Mutex<TurnSettings>,
     skills: Vec<Skill>,
-    /// Serialises `turn/start` so two normal turns cannot race.
+    /// Serialises normal turn and manual compaction starts.
     starting: Mutex<()>,
 }
 
@@ -285,7 +286,8 @@ impl CodexSession {
             plan: mode.as_deref() == Some(PLAN_MODE),
             plan_on_server: false,
         };
-        let commands = parts.skills.iter().map(Skill::command).collect();
+        let mut commands = parts.skills.iter().map(Skill::command).collect();
+        advertise_compact(&mut commands);
         let session = Self {
             session_id: SessionId::new(parts.thread_id.clone()),
             thread_id: parts.thread_id,
@@ -341,11 +343,7 @@ impl CodexSession {
 
     fn start_turn(&self, input: Vec<Value>) -> Result<TurnReceipt, HarnessError> {
         let _guard = lock(&self.starting)?;
-        if self
-            .conn
-            .with_translator(|tr| tr.current_turn_id())?
-            .is_some()
-        {
+        if self.conn.with_translator(|tr| tr.is_busy())? {
             return Err(HarnessError::InvalidArgument(
                 "a codex turn is already in flight; steer it instead".into(),
             ));
@@ -360,6 +358,34 @@ impl CodexSession {
             turn_id: TurnId::new(turn_id),
         })
     }
+
+    fn start_compaction(&self, instructions: Option<String>) -> Result<TurnReceipt, HarnessError> {
+        if instructions.is_some() {
+            return Err(HarnessError::InvalidArgument(
+                "codex /compact does not accept custom instructions".into(),
+            ));
+        }
+        let _guard = lock(&self.starting)?;
+        if !self
+            .conn
+            .with_translator(CodexTranslator::reserve_compaction)?
+        {
+            return Err(HarnessError::InvalidArgument(
+                "a codex turn is already in flight; wait for it to finish before compacting".into(),
+            ));
+        }
+        if let Err(err) = self.conn.call(
+            "thread/compact/start",
+            json!({ "threadId": self.thread_id }),
+            RPC_TIMEOUT,
+        ) {
+            let _ = self
+                .conn
+                .with_translator(CodexTranslator::clear_compaction_reservation);
+            return Err(err);
+        }
+        Ok(TurnReceipt::Handled)
+    }
 }
 
 impl HarnessSession for CodexSession {
@@ -368,6 +394,9 @@ impl HarnessSession for CodexSession {
     }
 
     fn send_turn(&self, input: TurnInput) -> Result<TurnReceipt, HarnessError> {
+        if let Some(instructions) = parse_compact_command(&input) {
+            return self.start_compaction(instructions);
+        }
         let items = build_user_input(&input.blocks, &self.skills);
         if items.is_empty() {
             return Err(HarnessError::InvalidArgument(
@@ -377,7 +406,7 @@ impl HarnessSession for CodexSession {
         match input.mode {
             TurnMode::Normal => self.start_turn(items),
             TurnMode::Steer => {
-                let Some(turn_id) = self.conn.with_translator(|tr| tr.current_turn_id())? else {
+                let Some(turn_id) = self.conn.with_translator(|tr| tr.steerable_turn_id())? else {
                     return self.start_turn(items);
                 };
                 let result = self.conn.call(

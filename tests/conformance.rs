@@ -554,6 +554,189 @@ fn turn_submit_codex_quick_completion() {
 }
 
 #[test]
+fn compact_is_advertised_without_replacing_an_existing_command() {
+    for (existing, env) in [(false, &[][..]), (true, &[("COMPACT_COMMAND", "1")][..])] {
+        for provider in providers(Path::new(FAKE_AGENT)) {
+            let who = provider.id();
+            let existing_source = match who.as_str() {
+                "pi" => "extension",
+                "codex" => "skill",
+                _ => continue,
+            };
+            let cwd = tempdir().unwrap();
+            let (_session, events) = open_with(provider.as_ref(), cwd.path(), None, &[], env, &[]);
+            let seen = drain_until_idle(who.as_str(), &events);
+            let [HarnessEvent::SessionReady { commands, .. }, ..] = seen.as_slice() else {
+                panic!("{who}: missing SessionReady: {seen:?}");
+            };
+            let compact: Vec<_> = commands
+                .iter()
+                .filter(|cmd| cmd.name == "compact")
+                .collect();
+            assert_eq!(compact.len(), 1, "{who}: {commands:?}");
+            let (source, description) = if existing {
+                (existing_source, "Existing compact")
+            } else {
+                ("builtin", "Compact conversation context")
+            };
+            assert_eq!(compact[0].source.as_deref(), Some(source));
+            assert_eq!(compact[0].description.as_deref(), Some(description));
+        }
+    }
+}
+
+#[test]
+fn pi_compact_returns_before_the_rpc_reply_and_reports_each_outcome_once() {
+    let provider = PiProvider::new().with_binary(Path::new(FAKE_AGENT));
+    let cwd = tempdir().unwrap();
+    let (session, events) = open_with(
+        &provider,
+        cwd.path(),
+        None,
+        &[],
+        &[("RECORD_WIRE", "1")],
+        &[],
+    );
+    drain_until_idle("pi", &events);
+    for (command, outcome, level, message) in [
+        (
+            "/compact  Focus on tests\nand failures  ",
+            "success",
+            NoticeLevel::Info,
+            "Compacted conversation context (150000 -> 32000 tokens)",
+        ),
+        (
+            "/compact",
+            "event_error",
+            NoticeLevel::Error,
+            "Compaction failed: summary failed",
+        ),
+        (
+            "/compact",
+            "response_error",
+            NoticeLevel::Error,
+            "Compaction failed: nothing to compact",
+        ),
+    ] {
+        assert_eq!(
+            session.send_turn(normal_input(command)).unwrap(),
+            TurnReceipt::Handled
+        );
+        assert!(matches!(
+            session.send_turn(normal_input("/compact")),
+            Err(HarnessError::InvalidArgument(_))
+        ));
+        session
+            .send_extension(
+                "pi.rpc",
+                json!({ "type": "test_finish_compact", "outcome": outcome }),
+            )
+            .unwrap();
+        let seen = drain_until_idle("pi", &events);
+        assert_eq!(
+            seen.iter()
+                .filter(|event| matches!(event, HarnessEvent::Notice { .. }))
+                .collect::<Vec<_>>(),
+            [&HarnessEvent::Notice {
+                level,
+                message: message.into()
+            }]
+        );
+        assert!(!seen.iter().any(|event| matches!(
+            event,
+            HarnessEvent::TurnStarted { .. } | HarnessEvent::TurnFinished { .. }
+        )));
+        assert!(events.try_recv().is_err(), "duplicate events after Idle");
+    }
+    let calls: Vec<_> = wire_frames(cwd.path())
+        .into_iter()
+        .filter(|frame| frame["type"] == "compact")
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[0]["customInstructions"],
+        "Focus on tests\nand failures"
+    );
+    assert!(
+        calls[1..]
+            .iter()
+            .all(|frame| frame.get("customInstructions").is_none())
+    );
+
+    assert!(matches!(
+        session.send_turn(normal_input("continue")),
+        Ok(TurnReceipt::Started { .. })
+    ));
+    while !matches!(
+        events.recv_timeout(Duration::from_secs(10)).unwrap(),
+        HarnessEvent::TurnStarted { .. }
+    ) {}
+    assert!(matches!(
+        session.send_turn(normal_input("/compact")),
+        Err(HarnessError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn codex_compact_uses_its_own_rpc_without_creating_a_minah_turn() {
+    let provider = CodexProvider::with_config(CodexConfig {
+        binary: FAKE_AGENT.into(),
+    });
+    let cwd = tempdir().unwrap();
+    let (session, events) = open_with(
+        &provider,
+        cwd.path(),
+        None,
+        &[],
+        &[("RECORD_WIRE", "1"), ("INTERRUPT", "1")],
+        &[],
+    );
+    drain_until_idle("codex", &events);
+    assert!(
+        matches!(session.send_turn(normal_input("/compact focus on tests")), Err(HarnessError::InvalidArgument(message)) if message == "codex /compact does not accept custom instructions")
+    );
+    assert!(matches!(
+        session.send_turn(normal_input("work")),
+        Ok(TurnReceipt::Started { .. })
+    ));
+    assert!(
+        matches!(session.send_turn(normal_input("/compact")), Err(HarnessError::InvalidArgument(message)) if message == "a codex turn is already in flight; wait for it to finish before compacting")
+    );
+    session.interrupt().unwrap();
+    drain_until_idle("codex", &events);
+
+    assert_eq!(
+        session.send_turn(normal_input("/compact  ")).unwrap(),
+        TurnReceipt::Handled
+    );
+    assert_eq!(
+        drain_until_idle("codex", &events),
+        [
+            HarnessEvent::SessionStateChanged {
+                state: SessionState::Running
+            },
+            HarnessEvent::Notice {
+                level: NoticeLevel::Info,
+                message: "Codex compacted the conversation context".into()
+            },
+            HarnessEvent::SessionStateChanged {
+                state: SessionState::Idle
+            },
+        ]
+    );
+    let compact: Vec<_> = wire_frames(cwd.path())
+        .into_iter()
+        .filter(|frame| frame["method"] == "thread/compact/start")
+        .collect();
+    assert_eq!(compact.len(), 1);
+    assert_eq!(compact[0]["params"], json!({ "threadId": "s" }));
+    assert!(matches!(
+        session.send_turn(normal_input("continue")),
+        Ok(TurnReceipt::Started { .. })
+    ));
+}
+
+#[test]
 fn turn_interrupt_active() {
     for_each_provider(&[("INTERRUPT", "1")], &[], |who, _cwd, session, events| {
         drain_until_idle(who, &events);

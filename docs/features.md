@@ -100,6 +100,7 @@ This document defines the cross-harness behavioural contract that consumers of `
 | `config.thinking_level` | Optional | `session.open` | *(deferred)* | Y | P | Y | N | Matches `SessionConfigPatch.thinking_level`; Codex defers to next `turn/start`; ACP has no generic tier |
 | `config.options` | Optional | `session.open` | *(deferred)* | N | N | N | D | Generic `set_config_option` key-value patches |
 | `config.commands` | Optional | `session.open` | *(matrix-only)* | Y | Y | Y | D | Slash-command / skill discovery |
+| `session.compact` | Optional | `config.commands` | *(matrix-only)* | Y | Y | Y | D | Submit `/compact` as normal text input; Codex does not accept custom instructions |
 | `config.mcp` | Optional | `session.open` | `supports_mcp` | N | Y | Y | D | Session-scoped MCP server configuration |
 | `config.env` | Core | `session.open` | — | Y | Y | Y | Y | `SessionSpec.env` is applied after `SessionSpec.env_remove` |
 

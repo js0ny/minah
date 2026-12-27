@@ -18,6 +18,7 @@ use crate::contract::{
 };
 use crate::error::HarnessError;
 use crate::provider::HarnessSession;
+use crate::providers::commands::{advertise_compact, parse_compact_command};
 use crate::providers::pi::history::{accumulate_usage, parse_pi_usage, stop_reason_to_turn_status};
 use crate::providers::process::{EventSink, refuse_writes, terminate_process_group};
 
@@ -29,6 +30,8 @@ pub struct PiRpcTranslator {
     /// Between the first `turn_start` and `agent_settled`: further turns belong to the same run,
     /// not to a prompt submitted meanwhile.
     run_active: bool,
+    compaction_running: bool,
+    compact_request: Option<String>,
     active_text_item: Option<ItemId>,
     active_reasoning_item: Option<ItemId>,
     open_tools: HashSet<String>,
@@ -48,6 +51,8 @@ impl PiRpcTranslator {
             active_turn_id: None,
             pending_turn_id: None,
             run_active: false,
+            compaction_running: false,
+            compact_request: None,
             active_text_item: None,
             active_reasoning_item: None,
             open_tools: HashSet::new(),
@@ -150,6 +155,50 @@ impl PiRpcTranslator {
 
     pub fn current_config(&self) -> SessionConfig {
         self.config.clone()
+    }
+
+    fn has_open_run(&self) -> bool {
+        self.run_active || self.active_turn_id.is_some()
+    }
+
+    fn finish_compaction(
+        &mut self,
+        notice: HarnessEvent,
+        retry: bool,
+        out: &mut Vec<HarnessEvent>,
+    ) {
+        self.compaction_running = false;
+        out.push(notice);
+        if !retry && !self.has_open_run() {
+            out.push(HarnessEvent::SessionStateChanged {
+                state: SessionState::Idle,
+            });
+        }
+    }
+
+    fn compact_response(&mut self, frame: &Value) -> Vec<HarnessEvent> {
+        let Some(request_id) = self.compact_request.as_deref() else {
+            return Vec::new();
+        };
+        if frame.get("command").and_then(Value::as_str) != Some("compact")
+            || frame.get("id").and_then(Value::as_str) != Some(request_id)
+        {
+            return Vec::new();
+        }
+        self.compact_request = None;
+        let notice = if frame.get("success").and_then(Value::as_bool) != Some(true) {
+            compaction_failure(
+                frame
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error"),
+            )
+        } else {
+            compaction_success(frame.get("data"))
+        };
+        let mut out = Vec::new();
+        self.finish_compaction(notice, false, &mut out);
+        out
     }
 
     pub fn translate_frame(&mut self, frame: &Value) -> Vec<HarnessEvent> {
@@ -349,15 +398,44 @@ impl PiRpcTranslator {
                     message: msg,
                 });
             }
-            "auto_compaction_start"
-            | "auto_compaction_end"
-            | "auto_retry_start"
-            | "auto_retry_end"
-            | "queue_update" => {
-                out.push(HarnessEvent::Extension {
-                    namespace: format!("pi.{frame_type}"),
-                    payload: frame.clone(),
-                });
+            "compaction_start" | "auto_compaction_start" => {
+                out.push(pi_extension(frame_type, frame));
+                if !self.compaction_running && !self.has_open_run() {
+                    out.push(HarnessEvent::SessionStateChanged {
+                        state: SessionState::Running,
+                    });
+                }
+                self.compaction_running = true;
+            }
+            "compaction_end" | "auto_compaction_end" => {
+                out.push(pi_extension(frame_type, frame));
+                if matches!(
+                    frame.get("reason").and_then(Value::as_str),
+                    None | Some("manual")
+                ) {
+                    // The end event already reports the outcome; ignore the subsequent RPC reply.
+                    self.compact_request = None;
+                }
+                let notice = if frame.get("aborted").and_then(Value::as_bool) == Some(true) {
+                    HarnessEvent::Notice {
+                        level: NoticeLevel::Warning,
+                        message: "Compaction aborted".into(),
+                    }
+                } else if let Some(message) = frame
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty())
+                {
+                    compaction_failure(message)
+                } else {
+                    compaction_success(frame.get("result"))
+                };
+                let retry = frame.get("willRetry").and_then(Value::as_bool) == Some(true);
+                self.finish_compaction(notice, retry, &mut out);
+            }
+            "auto_retry_start" | "auto_retry_end" | "queue_update" => {
+                out.push(pi_extension(frame_type, frame));
             }
             _ => {}
         }
@@ -978,6 +1056,36 @@ fn extract_toolcall_start(evt: &Value) -> (Option<String>, Option<String>) {
     (fallback_id, fallback_name)
 }
 
+fn pi_extension(frame_type: &str, frame: &Value) -> HarnessEvent {
+    HarnessEvent::Extension {
+        namespace: format!("pi.{frame_type}"),
+        payload: frame.clone(),
+    }
+}
+
+fn compaction_success(result: Option<&Value>) -> HarnessEvent {
+    let mut message = "Compacted conversation context".to_owned();
+    if let Some(result) = result
+        && let (Some(before), Some(after)) = (
+            result.get("tokensBefore").and_then(Value::as_u64),
+            result.get("estimatedTokensAfter").and_then(Value::as_u64),
+        )
+    {
+        message = format!("{message} ({before} -> {after} tokens)");
+    }
+    HarnessEvent::Notice {
+        level: NoticeLevel::Info,
+        message,
+    }
+}
+
+fn compaction_failure(message: &str) -> HarnessEvent {
+    HarnessEvent::Notice {
+        level: NoticeLevel::Error,
+        message: format!("Compaction failed: {message}"),
+    }
+}
+
 fn extract_text_from_message(msg: &Value) -> String {
     match msg.get("content") {
         Some(Value::String(s)) => s.clone(),
@@ -1062,10 +1170,11 @@ impl PiSession {
         if let Some(fork) = fork {
             fork.validate_result(state_resp.get("sessionId").and_then(Value::as_str))?;
         }
-        let commands = session
+        let mut commands = session
             .call_rpc("get_commands", json!({}))
             .map(|v| parse_pi_commands(&v))
             .unwrap_or_default();
+        advertise_compact(&mut commands);
         let models = session
             .call_rpc("get_available_models", json!({}))
             .map(|v| parse_pi_models(&v))
@@ -1175,6 +1284,42 @@ impl PiSession {
         Ok(resp.get("data").cloned().unwrap_or(Value::Null))
     }
 
+    fn start_compaction(&self, instructions: Option<String>) -> Result<TurnReceipt, HarnessError> {
+        let req_id = self.next_req_id();
+        let mut frame = json!({ "id": req_id, "type": "compact" });
+        if let Some(instructions) = instructions {
+            frame["customInstructions"] = json!(instructions);
+        }
+        {
+            let mut tr = self
+                .translator
+                .lock()
+                .map_err(|_| HarnessError::Protocol("translator mutex poisoned".into()))?;
+            if tr.has_open_run() || tr.pending_turn_id.is_some() {
+                return Err(HarnessError::InvalidArgument(
+                    "a pi turn is already in flight; wait for it to finish before compacting"
+                        .into(),
+                ));
+            }
+            if tr.compact_request.is_some() || tr.compaction_running {
+                return Err(HarnessError::InvalidArgument(
+                    "pi compaction is already in flight".into(),
+                ));
+            }
+            tr.compact_request = Some(req_id.clone());
+        }
+        // Pi replies only after summarisation. The reader handles the outcome without an RPC timeout.
+        if let Err(err) = self.write_frame(&frame) {
+            if let Ok(mut tr) = self.translator.lock()
+                && tr.compact_request.as_deref() == Some(&req_id)
+            {
+                tr.compact_request = None;
+            }
+            return Err(err);
+        }
+        Ok(TurnReceipt::Handled)
+    }
+
     fn resolve_model_provider(&self, model_spec: &str) -> (Option<String>, String) {
         if let Some((provider, model_id)) = model_spec.split_once('/') {
             return (Some(provider.to_owned()), model_id.to_owned());
@@ -1200,6 +1345,9 @@ impl HarnessSession for PiSession {
     }
 
     fn send_turn(&self, input: TurnInput) -> Result<TurnReceipt, HarnessError> {
+        if let Some(instructions) = parse_compact_command(&input) {
+            return self.start_compaction(instructions);
+        }
         let req_id = self.next_req_id();
         let frame = build_pi_turn_command(&req_id, &input)?;
         let (command, (turn_id, reserved)) = match input.mode {
@@ -1208,6 +1356,11 @@ impl HarnessSession for PiSession {
                     .translator
                     .lock()
                     .map_err(|_| HarnessError::Protocol("translator mutex poisoned".into()))?;
+                if tr.compact_request.is_some() {
+                    return Err(HarnessError::InvalidArgument(
+                        "pi compaction is already in flight".into(),
+                    ));
+                }
                 ("prompt", tr.reserve_turn_id())
             }
             TurnMode::Steer => ("steer", (new_turn_id(), false)),
@@ -1370,18 +1523,23 @@ fn spawn_reader(
                 }
             };
 
-            if frame.get("type").and_then(Value::as_str) == Some("response") {
-                if let Some(id) = frame.get("id").and_then(Value::as_str)
-                    && let Ok(mut map) = pending.lock()
-                    && let Some(tx) = map.remove(id)
-                {
-                    let _ = tx.send(frame);
-                }
+            let is_response = frame.get("type").and_then(Value::as_str) == Some("response");
+            if is_response
+                && let Some(tx) = frame
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| pending.lock().ok()?.remove(id))
+            {
+                let _ = tx.send(frame);
                 continue;
             }
 
             let translated = if let Ok(mut tr) = translator.lock() {
-                tr.translate_frame(&frame)
+                if is_response {
+                    tr.compact_response(&frame)
+                } else {
+                    tr.translate_frame(&frame)
+                }
             } else {
                 Vec::new()
             };
@@ -1422,6 +1580,102 @@ fn spawn_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_compaction_translates_current_and_legacy_events() {
+        for (start_type, end_type) in [
+            ("compaction_start", "compaction_end"),
+            ("auto_compaction_start", "auto_compaction_end"),
+        ] {
+            let mut tr = PiRpcTranslator::new(SessionConfig::default());
+            let start = json!({ "type": start_type });
+            assert_eq!(
+                tr.translate_frame(&start),
+                [
+                    HarnessEvent::Extension {
+                        namespace: format!("pi.{start_type}"),
+                        payload: start
+                    },
+                    HarnessEvent::SessionStateChanged {
+                        state: SessionState::Running
+                    },
+                ],
+            );
+            let end =
+                json!({ "type": end_type, "aborted": true, "errorMessage": "aborted by user" });
+            assert_eq!(
+                tr.translate_frame(&end),
+                [
+                    HarnessEvent::Extension {
+                        namespace: format!("pi.{end_type}"),
+                        payload: end
+                    },
+                    HarnessEvent::Notice {
+                        level: NoticeLevel::Warning,
+                        message: "Compaction aborted".into()
+                    },
+                    HarnessEvent::SessionStateChanged {
+                        state: SessionState::Idle
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn compaction_does_not_settle_a_retry_or_an_open_pi_run() {
+        let mut tr = PiRpcTranslator::new(SessionConfig::default());
+        tr.translate_frame(&json!({ "type": "compaction_start" }));
+        let end = json!({ "type": "compaction_end", "reason": "overflow", "willRetry": true });
+        assert_eq!(
+            tr.translate_frame(&end),
+            [
+                HarnessEvent::Extension {
+                    namespace: "pi.compaction_end".into(),
+                    payload: end
+                },
+                HarnessEvent::Notice {
+                    level: NoticeLevel::Info,
+                    message: "Compacted conversation context".into()
+                },
+            ],
+        );
+
+        tr.translate_frame(&json!({ "type": "agent_start" }));
+        tr.translate_frame(&json!({ "type": "turn_start" }));
+        let start = json!({ "type": "compaction_start", "reason": "threshold" });
+        assert_eq!(
+            tr.translate_frame(&start),
+            [HarnessEvent::Extension {
+                namespace: "pi.compaction_start".into(),
+                payload: start
+            }],
+        );
+        let end = json!({ "type": "compaction_end", "reason": "threshold", "errorMessage": "failed", "willRetry": false });
+        assert_eq!(
+            tr.translate_frame(&end),
+            [
+                HarnessEvent::Extension {
+                    namespace: "pi.compaction_end".into(),
+                    payload: end
+                },
+                HarnessEvent::Notice {
+                    level: NoticeLevel::Error,
+                    message: "Compaction failed: failed".into()
+                },
+            ],
+        );
+        let settled = tr.translate_frame(&json!({ "type": "agent_settled" }));
+        assert!(matches!(
+            settled.as_slice(),
+            [
+                HarnessEvent::TurnFinished { .. },
+                HarnessEvent::SessionStateChanged {
+                    state: SessionState::Idle
+                },
+            ]
+        ));
+    }
 
     #[test]
     fn models_and_turn_usage_carry_the_context_window() {

@@ -701,6 +701,80 @@ fn spawned_agents_nest_their_thread_activity() {
 }
 
 #[test]
+fn compaction_items_do_not_open_turns_or_duplicate_legacy_notices() {
+    for methods in [
+        ["item/completed", "thread/compacted"],
+        ["thread/compacted", "item/completed"],
+    ] {
+        let mut tr = CodexTranslator::new(THREAD);
+        let item = json!({ "threadId": THREAD, "turnId": "t1", "item": { "type": "contextCompaction", "id": "c1" } });
+        let legacy = json!({ "threadId": THREAD, "turnId": "t1" });
+        let params = |method| {
+            if method == "thread/compacted" {
+                &legacy
+            } else {
+                &item
+            }
+        };
+        assert!(tr.translate("item/started", &item).is_empty());
+        assert_eq!(
+            tr.translate(methods[0], params(methods[0])),
+            [HarnessEvent::Notice {
+                level: NoticeLevel::Info,
+                message: "Codex compacted the conversation context".into(),
+            }],
+        );
+        assert!(tr.translate(methods[1], params(methods[1])).is_empty());
+        assert!(!tr.is_busy());
+        assert!(!tr.begin_turn("next").is_empty());
+    }
+}
+
+#[test]
+fn manual_compaction_releases_the_session_if_codex_reports_an_error() {
+    let mut tr = CodexTranslator::new(THREAD);
+    let error = json!({ "threadId": THREAD, "turnId": "t1", "error": { "message": "compaction failed" }, "willRetry": false });
+    assert!(tr.reserve_compaction());
+    assert!(!tr.reserve_compaction());
+    assert_eq!(
+        tr.translate("error", &error),
+        [HarnessEvent::Notice {
+            level: NoticeLevel::Error,
+            message: "compaction failed".into()
+        }],
+    );
+    assert!(!tr.is_busy());
+
+    assert!(tr.reserve_compaction());
+    assert_eq!(
+        tr.translate(
+            "turn/started",
+            &json!({ "threadId": THREAD, "turn": { "id": "t1" } })
+        ),
+        [HarnessEvent::SessionStateChanged {
+            state: SessionState::Running
+        }],
+    );
+    assert!(tr.is_busy());
+    assert!(tr.steerable_turn_id().is_none());
+    assert_eq!(
+        tr.translate("error", &error),
+        [HarnessEvent::Notice {
+            level: NoticeLevel::Error,
+            message: "compaction failed".into()
+        }],
+    );
+    assert_eq!(
+        tr.translate("turn/completed", &json!({
+            "threadId": THREAD,
+            "turn": { "id": "t1", "status": "failed", "error": { "message": "compaction failed" } },
+        })),
+        [HarnessEvent::SessionStateChanged { state: SessionState::Idle }],
+    );
+    assert!(!tr.is_busy());
+}
+
+#[test]
 fn command_approvals_offer_the_decisions_codex_lists() {
     let params = json!({
         "threadId": THREAD, "turnId": "turn-1", "itemId": "c1", "kind": "command",

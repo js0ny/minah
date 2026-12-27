@@ -9,6 +9,7 @@
 # INTERRUPT    complete an active turn as cancelled when an interrupt arrives
 # SETTLE       emit a full turn completion and idle settlement sequence on every prompt
 # RECORD_WIRE records native arguments and request frames for explicit wire assertions.
+# COMPACT_COMMAND lists an existing compact extension or skill.
 case "$1" in
   --acp-probe|--acp-no-fork) ;;
   *)
@@ -30,6 +31,7 @@ for arg do
 done
 
 pi_active=
+pi_compact_id=
 claude_active=
 acp_prompt_id=
 codex_thread_id=s
@@ -72,6 +74,16 @@ while IFS= read -r line; do
           codex_thread_id="$forked_id"
           echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"'"$forked_id"'","tokenUsage":{"last":{"totalTokens":42},"modelContextWindow":200}}}'
           echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"thread":{"id":"'"$forked_id"'"},"model":"fork-model"}}' ;;
+        *'"thread/compact/start"'*)
+          echo '{"jsonrpc":"2.0","id":'"$id"',"result":{}}'
+          echo '{"method":"turn/started","params":{"threadId":"'"$codex_thread_id"'","turn":{"id":"compact-turn"}}}'
+          echo '{"method":"item/started","params":{"threadId":"'"$codex_thread_id"'","turnId":"compact-turn","item":{"id":"compaction","type":"contextCompaction"}}}'
+          echo '{"method":"item/completed","params":{"threadId":"'"$codex_thread_id"'","turnId":"compact-turn","item":{"id":"compaction","type":"contextCompaction"}}}'
+          echo '{"method":"turn/completed","params":{"threadId":"'"$codex_thread_id"'","turn":{"id":"compact-turn","status":"completed"}}}' ;;
+        *'"skills/list"'*)
+          data='[]'
+          [ -n "$COMPACT_COMMAND" ] && data='[{"skills":[{"name":"compact","path":"/skill/SKILL.md","description":"Existing compact"}]}]'
+          echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"data":'"$data"'}}' ;;
         *'"session/prompt"'*) acp_prompt_id="$id" ;;
         *'"session/load"'*)
           echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed history"}}}}'
@@ -81,6 +93,26 @@ while IFS= read -r line; do
       esac ;;
     *'"type":"user"'*)
       claude_active=1 ;;
+    *'"type":"get_commands"'*)
+      commands='[]'
+      [ -n "$COMPACT_COMMAND" ] && commands='[{"name":"compact","description":"Existing compact","source":"extension"}]'
+      echo '{"type":"response","id":"'"$id"'","success":true,"data":{"commands":'"$commands"'}}' ;;
+    *'"type":"compact"'*)
+      pi_compact_id="$id" ;;
+    *'"type":"test_finish_compact"'*)
+      case "$line" in
+        *'"outcome":"success"'*)
+          echo '{"type":"compaction_start","reason":"manual"}'
+          echo '{"type":"compaction_end","reason":"manual","result":{"tokensBefore":150000,"estimatedTokensAfter":32000}}'
+          echo '{"type":"response","id":"'"$pi_compact_id"'","command":"compact","success":true}' ;;
+        *'"outcome":"event_error"'*)
+          echo '{"type":"compaction_start","reason":"manual"}'
+          echo '{"type":"compaction_end","reason":"manual","errorMessage":"summary failed"}'
+          echo '{"type":"response","id":"'"$pi_compact_id"'","command":"compact","success":false,"error":"summary failed"}' ;;
+        *)
+          echo '{"type":"response","id":"'"$pi_compact_id"'","command":"compact","success":false,"error":"nothing to compact"}' ;;
+      esac
+      echo '{"type":"response","id":"'"$id"'","success":true}' ;;
     *)
       case "$line" in
         *'"message":"/'*) disposition=handled ;;

@@ -484,6 +484,10 @@ pub struct CodexTranslator {
     thread_id: String,
     include_user_messages: bool,
     turn: Option<TurnId>,
+    /// The server uses a turn for manual compaction, but `Handled` must not expose turn events.
+    compacting: bool,
+    compaction_error_reported: bool,
+    reported_compaction_turn: Option<TurnId>,
     items: HashMap<String, OpenItem>,
     /// Item metadata kept for approval prompts that only reference an item id.
     item_details: HashMap<String, Value>,
@@ -501,6 +505,9 @@ impl CodexTranslator {
             thread_id: thread_id.into(),
             include_user_messages: false,
             turn: None,
+            compacting: false,
+            compaction_error_reported: false,
+            reported_compaction_turn: None,
             items: HashMap::new(),
             item_details: HashMap::new(),
             child_threads: HashMap::new(),
@@ -521,6 +528,32 @@ impl CodexTranslator {
 
     pub fn current_turn_id(&self) -> Option<TurnId> {
         self.turn.clone()
+    }
+
+    pub fn steerable_turn_id(&self) -> Option<TurnId> {
+        if self.compacting {
+            None
+        } else {
+            self.current_turn_id()
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.turn.is_some() || self.compacting
+    }
+
+    pub fn reserve_compaction(&mut self) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        self.compacting = true;
+        true
+    }
+
+    pub fn clear_compaction_reservation(&mut self) {
+        if self.turn.is_none() {
+            self.compacting = false;
+        }
     }
 
     pub fn item_detail(&self, item_id: &str) -> Option<&Value> {
@@ -544,7 +577,9 @@ impl CodexTranslator {
         let turn_id = TurnId::new(turn_id);
         self.turn = Some(turn_id.clone());
         self.turn_base = self.totals;
-        out.push(HarnessEvent::TurnStarted { turn_id });
+        if !self.compacting {
+            out.push(HarnessEvent::TurnStarted { turn_id });
+        }
         out.push(HarnessEvent::SessionStateChanged {
             state: SessionState::Running,
         });
@@ -553,9 +588,17 @@ impl CodexTranslator {
 
     /// Closes the open turn locally, e.g. when the app-server dies mid-turn.
     pub fn abort_turn(&mut self, message: &str) -> Vec<HarnessEvent> {
+        let compacting = std::mem::take(&mut self.compacting);
+        self.compaction_error_reported = false;
         let Some(turn_id) = self.turn.take() else {
             return Vec::new();
         };
+        if compacting {
+            return vec![HarnessEvent::Notice {
+                level: NoticeLevel::Error,
+                message: message.to_owned(),
+            }];
+        }
         let mut out = Vec::new();
         self.finish_open_items(&turn_id, ItemStatus::Failed, &mut out);
         out.push(HarnessEvent::Notice {
@@ -591,16 +634,24 @@ impl CodexTranslator {
                 }
             }
             "turn/completed" => self.on_turn_completed(params, &mut out),
-            "item/started" => {
+            "item/started" | "item/completed" => {
                 if let Some(item) = params.get("item") {
-                    let turn = self.turn_for(params, &mut out);
-                    self.on_item_started(&turn, item, parent, &mut out);
-                }
-            }
-            "item/completed" => {
-                if let Some(item) = params.get("item") {
-                    let turn = self.turn_for(params, &mut out);
-                    self.on_item_completed(&turn, item, parent, &mut out);
+                    if item.get("type").and_then(Value::as_str) == Some("contextCompaction") {
+                        if parent.is_none() {
+                            if method == "item/started" {
+                                self.reported_compaction_turn = None;
+                            } else {
+                                self.report_compaction(params, &mut out);
+                            }
+                        }
+                    } else {
+                        let turn = self.turn_for(params, &mut out);
+                        if method == "item/started" {
+                            self.on_item_started(&turn, item, parent, &mut out);
+                        } else {
+                            self.on_item_completed(&turn, item, parent, &mut out);
+                        }
+                    }
                 }
             }
             "item/agentMessage/delta" | "item/plan/delta" => {
@@ -658,6 +709,13 @@ impl CodexTranslator {
                     .and_then(Value::as_str)
                     .unwrap_or("codex reported an error");
                 let retrying = params.get("willRetry").and_then(Value::as_bool) == Some(true);
+                if self.compacting && !retrying {
+                    if self.turn.is_some() {
+                        self.compaction_error_reported = true;
+                    } else {
+                        self.clear_compaction_reservation();
+                    }
+                }
                 out.push(HarnessEvent::Notice {
                     level: if retrying {
                         NoticeLevel::Warning
@@ -673,6 +731,9 @@ impl CodexTranslator {
                     .or_else(|| params.get("summary"))
                     .and_then(Value::as_str)
                 {
+                    if method == "warning" && message.starts_with("Cannot start /compact.") {
+                        self.clear_compaction_reservation();
+                    }
                     out.push(HarnessEvent::Notice {
                         level: NoticeLevel::Warning,
                         message: message.to_owned(),
@@ -689,13 +750,26 @@ impl CodexTranslator {
                         .unwrap_or("another model")
                 ),
             }),
-            "thread/compacted" => out.push(HarnessEvent::Notice {
-                level: NoticeLevel::Info,
-                message: "Codex compacted the conversation context".into(),
-            }),
+            "thread/compacted" => self.report_compaction(params, &mut out),
             _ => {}
         }
         out
+    }
+
+    fn report_compaction(&mut self, params: &Value, out: &mut Vec<HarnessEvent>) {
+        let turn_id = params
+            .get("turnId")
+            .and_then(Value::as_str)
+            .map(TurnId::new);
+        // Modern servers report the item; older ones can also emit the deprecated notification.
+        if turn_id.is_some() && turn_id == self.reported_compaction_turn {
+            return;
+        }
+        self.reported_compaction_turn = turn_id;
+        out.push(HarnessEvent::Notice {
+            level: NoticeLevel::Info,
+            message: "Codex compacted the conversation context".into(),
+        });
     }
 
     /// Item notifications may outrun `turn/started`; adopt their turn id if none is open.
@@ -726,6 +800,30 @@ impl CodexTranslator {
             Some("failed") => TurnStatus::Failed,
             _ => TurnStatus::Completed,
         };
+        if self.compacting {
+            self.compacting = false;
+            let error_reported = std::mem::take(&mut self.compaction_error_reported);
+            match status {
+                TurnStatus::Failed if !error_reported => out.push(HarnessEvent::Notice {
+                    level: NoticeLevel::Error,
+                    message: turn
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Codex compaction failed")
+                        .into(),
+                }),
+                TurnStatus::Cancelled => out.push(HarnessEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    message: "Codex compaction aborted".into(),
+                }),
+                _ => {}
+            }
+            self.turn = None;
+            out.push(HarnessEvent::SessionStateChanged {
+                state: SessionState::Idle,
+            });
+            return;
+        }
         if status == TurnStatus::Failed
             && let Some(message) = turn.pointer("/error/message").and_then(Value::as_str)
         {
