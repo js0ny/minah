@@ -32,6 +32,7 @@ pub struct PiRpcTranslator {
     active_text_item: Option<ItemId>,
     active_reasoning_item: Option<ItemId>,
     open_tools: HashSet<String>,
+    tools_with_args: HashSet<String>,
     /// Usage reported for the current pi LLM step (`message_end` and `turn_end` carry the same
     /// message, so replacing here avoids double-counting before folding into `turn_usage`).
     step_usage: Option<Usage>,
@@ -50,6 +51,7 @@ impl PiRpcTranslator {
             active_text_item: None,
             active_reasoning_item: None,
             open_tools: HashSet::new(),
+            tools_with_args: HashSet::new(),
             step_usage: None,
             turn_usage: None,
             last_stop_reason: None,
@@ -254,24 +256,12 @@ impl PiRpcTranslator {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                if self.open_tools.insert(call_id.clone()) {
-                    let name = frame
-                        .get("toolName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned();
-                    let arguments = frame.get("args").cloned().unwrap_or(Value::Null);
-                    out.push(HarnessEvent::ItemStarted {
-                        turn_id: tid,
-                        item_id: ItemId::new(call_id),
-                        parent_item_id: None,
-                        kind: ItemKind::ToolCall {
-                            name,
-                            arguments,
-                            title: None,
-                        },
-                    });
-                }
+                let name = frame
+                    .get("toolName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let arguments = frame.get("args").cloned().unwrap_or(Value::Null);
+                self.ensure_tool_started(&tid, &call_id, name, arguments, &mut out);
             }
             "tool_execution_update" => {
                 let tid = self.ensure_turn(&mut out);
@@ -302,6 +292,7 @@ impl PiRpcTranslator {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let result = frame.get("result").cloned().unwrap_or(Value::Null);
+                self.tools_with_args.remove(&call_id);
                 if !self.open_tools.remove(&call_id) {
                     let name = frame
                         .get("toolName")
@@ -468,6 +459,32 @@ impl PiRpcTranslator {
             }
             "thinking_end" => {
                 self.finish_active_reasoning(&tid, out);
+            }
+            "toolcall_start" => {
+                self.finish_active_text(&tid, out);
+                self.finish_active_reasoning(&tid, out);
+                let (id, name) = extract_toolcall_start(evt);
+                if let Some(id) = id {
+                    self.ensure_tool_started(
+                        &tid,
+                        &id,
+                        name.as_deref().unwrap_or("unknown"),
+                        Value::Null,
+                        out,
+                    );
+                }
+            }
+            "toolcall_end" => {
+                if let Some(call) = evt.get("toolCall")
+                    && let Some(id) = call.get("id").and_then(Value::as_str)
+                {
+                    let name = call
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
+                    self.ensure_tool_started(&tid, id, name, arguments, out);
+                }
             }
             "error" => {
                 if let Some(reason) = evt.get("reason").and_then(Value::as_str) {
@@ -667,9 +684,45 @@ impl PiRpcTranslator {
         }
     }
 
+    fn ensure_tool_started(
+        &mut self,
+        turn_id: &TurnId,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        out: &mut Vec<HarnessEvent>,
+    ) {
+        if call_id.is_empty() {
+            return;
+        }
+        let has_args = !arguments.is_null();
+        if self.open_tools.insert(call_id.to_owned()) {
+            if has_args {
+                self.tools_with_args.insert(call_id.to_owned());
+            }
+            out.push(HarnessEvent::ItemStarted {
+                turn_id: turn_id.clone(),
+                item_id: ItemId::new(call_id),
+                parent_item_id: None,
+                kind: ItemKind::ToolCall {
+                    name: name.to_owned(),
+                    arguments,
+                    title: None,
+                },
+            });
+        } else if has_args && self.tools_with_args.insert(call_id.to_owned()) {
+            out.push(HarnessEvent::ItemDelta {
+                turn_id: turn_id.clone(),
+                item_id: ItemId::new(call_id),
+                delta: ItemDelta::ToolInput { arguments },
+            });
+        }
+    }
+
     fn flush_open_items(&mut self, turn_id: &TurnId, out: &mut Vec<HarnessEvent>) {
         self.finish_active_text(turn_id, out);
         self.finish_active_reasoning(turn_id, out);
+        self.tools_with_args.clear();
         let mut remaining: Vec<String> = self.open_tools.drain().collect();
         remaining.sort();
         for call_id in remaining {
@@ -883,6 +936,46 @@ pub fn parse_pi_models(data: &Value) -> Vec<ModelInfo> {
 /// `get_available_models` return it.
 pub fn model_context_window(model: &Value) -> Option<u64> {
     model.get("contextWindow").and_then(Value::as_u64)
+}
+
+fn extract_toolcall_start(evt: &Value) -> (Option<String>, Option<String>) {
+    let id = evt
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let name = evt
+        .get("toolName")
+        .or_else(|| evt.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if id.is_some() {
+        return (id, name);
+    }
+    let idx = evt
+        .get("contentIndex")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let block = idx.and_then(|i| {
+        evt.get("partial")
+            .and_then(|p| p.get("content"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.get(i))
+    });
+    let fallback_id = block
+        .and_then(|b| b.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let fallback_name = name.or_else(|| {
+        block
+            .and_then(|b| b.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    });
+    (fallback_id, fallback_name)
 }
 
 fn extract_text_from_message(msg: &Value) -> String {
@@ -1488,5 +1581,84 @@ mod tests {
         ] {
             assert_eq!(receipt(data, mode), expected);
         }
+    }
+
+    #[test]
+    fn streams_toolcall_start_and_populates_arguments_once() {
+        let mut tr = PiRpcTranslator::new(SessionConfig::default());
+        tr.translate_frame(&json!({ "type": "agent_start" }));
+        tr.translate_frame(&json!({ "type": "turn_start" }));
+
+        let started = tr.translate_frame(&json!({
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "toolcall_start",
+                "contentIndex": 0,
+                "id": "call_read_1",
+                "toolName": "read"
+            }
+        }));
+        assert_eq!(started.len(), 1);
+        assert!(matches!(
+            &started[0],
+            HarnessEvent::ItemStarted {
+                item_id,
+                kind: ItemKind::ToolCall { name, arguments, .. },
+                ..
+            } if item_id.as_str() == "call_read_1" && name == "read" && arguments.is_null()
+        ));
+
+        let ended = tr.translate_frame(&json!({
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "toolcall_end",
+                "contentIndex": 0,
+                "toolCall": {
+                    "id": "call_read_1",
+                    "name": "read",
+                    "arguments": { "path": "src/main.rs", "offset": 1, "limit": 20 }
+                }
+            }
+        }));
+        assert_eq!(ended.len(), 1);
+        assert!(matches!(
+            &ended[0],
+            HarnessEvent::ItemDelta {
+                item_id,
+                delta: ItemDelta::ToolInput { arguments },
+                ..
+            } if item_id.as_str() == "call_read_1"
+                && arguments == &json!({ "path": "src/main.rs", "offset": 1, "limit": 20 })
+        ));
+
+        // Execution start repeats the call id and args; must not emit duplicate events.
+        let exec_start = tr.translate_frame(&json!({
+            "type": "tool_execution_start",
+            "toolCallId": "call_read_1",
+            "toolName": "read",
+            "args": { "path": "src/main.rs", "offset": 1, "limit": 20 }
+        }));
+        assert!(
+            exec_start.is_empty(),
+            "unexpected duplicate events: {exec_start:?}"
+        );
+
+        let exec_end = tr.translate_frame(&json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_read_1",
+            "toolName": "read",
+            "result": { "content": [{ "type": "text", "text": "fn main() {}" }] },
+            "isError": false
+        }));
+        assert_eq!(exec_end.len(), 2);
+        assert!(matches!(exec_end[0], HarnessEvent::ItemDelta { .. }));
+        assert!(matches!(
+            &exec_end[1],
+            HarnessEvent::ItemFinished {
+                item_id,
+                status: ItemStatus::Completed,
+                ..
+            } if item_id.as_str() == "call_read_1"
+        ));
     }
 }

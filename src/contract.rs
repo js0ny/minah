@@ -425,6 +425,9 @@ pub enum ItemDelta {
     Reasoning {
         text: String,
     },
+    ToolInput {
+        arguments: serde_json::Value,
+    },
     ToolOutput {
         output: serde_json::Value,
         #[serde(default)]
