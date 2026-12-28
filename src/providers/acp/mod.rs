@@ -163,6 +163,8 @@ impl HarnessProvider for AcpProvider {
             supports_extensions: true,
             supports_mcp: true,
             supports_interactions: true,
+            supports_append_instructions: false,
+            supports_additional_dirs: false,
         }
     }
 
@@ -317,7 +319,9 @@ impl HarnessProvider for AcpProvider {
         &self,
         spec: SessionSpec,
     ) -> Result<(Box<dyn HarnessSession>, EventReceiver), HarnessError> {
-        spec.validate_fork_options(self.capabilities().supports_fork_at_turn)?;
+        let caps = self.capabilities();
+        spec.validate_context(&caps)?;
+        spec.validate_fork_options(caps.supports_fork_at_turn)?;
         let opts = if spec.provider_opts.is_null() {
             AcpLaunchOptions::default()
         } else {
@@ -397,6 +401,8 @@ fn capabilities_from_initialize(init: &Value, has_history_reader: bool) -> Capab
         supports_extensions: true,
         supports_mcp: agent_caps.and_then(|c| c.get("mcpCapabilities")).is_some(),
         supports_interactions: true,
+        supports_append_instructions: false,
+        supports_additional_dirs: false,
     }
 }
 

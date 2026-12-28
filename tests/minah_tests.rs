@@ -22,11 +22,16 @@ use minah::providers::pi::rpc::{
 };
 
 #[test]
-fn fork_contract_is_backwards_compatible() {
+fn session_options_are_backwards_compatible() {
     let old_spec = json!({"cwd": "/tmp", "resume": "old"});
     let spec: SessionSpec = serde_json::from_value(old_spec).unwrap();
     assert_eq!(spec.resume, Some("old".into()));
     assert!(spec.fork_from.is_none());
+    assert!(spec.append_instructions.is_none());
+    assert!(spec.additional_dirs.is_empty());
+    let encoded = serde_json::to_value(&spec).unwrap();
+    assert!(encoded.get("append_instructions").is_none());
+    assert!(encoded.get("additional_dirs").is_none());
     assert!(
         serde_json::to_value(spec)
             .unwrap()
@@ -48,9 +53,13 @@ fn fork_contract_is_backwards_compatible() {
 
     let mut old_caps = serde_json::to_value(Capabilities::default()).unwrap();
     let fields = old_caps.as_object_mut().unwrap();
+    fields.remove("supports_append_instructions");
+    fields.remove("supports_additional_dirs");
     fields.remove("supports_fork");
     fields.remove("supports_fork_at_turn");
     let caps: Capabilities = serde_json::from_value(old_caps).unwrap();
+    assert!(!caps.supports_append_instructions);
+    assert!(!caps.supports_additional_dirs);
     assert!(!caps.supports_fork);
     assert!(!caps.supports_fork_at_turn);
 }

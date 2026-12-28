@@ -20,3 +20,24 @@ pub fn default_registry() -> ProviderRegistry {
     registry.register(Box::new(CodexProvider::new()));
     registry
 }
+
+#[cfg(test)]
+fn context_specs() -> [(&'static str, crate::contract::SessionSpec); 3] {
+    use crate::contract::{ForkSource, SessionSpec};
+    let start: SessionSpec = serde_json::from_value(serde_json::json!({
+        "cwd": "/work", "append_instructions": "--extra text"
+    }))
+    .unwrap();
+    let resume = SessionSpec {
+        resume: Some("source".into()),
+        ..start.clone()
+    };
+    let fork = SessionSpec {
+        fork_from: Some(ForkSource {
+            session_id: "source".into(),
+            at_turn_id: None,
+        }),
+        ..start.clone()
+    };
+    [("start", start), ("resume", resume), ("fork", fork)]
+}

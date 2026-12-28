@@ -103,6 +103,18 @@ impl ClaudeProvider {
                 .unwrap_or_else(|| DEFAULT_PERMISSION_MODE.to_owned()),
         );
 
+        if let Some(text) = spec.instructions() {
+            args.extend(["--append-system-prompt".into(), text.to_owned()]);
+            if spec.resume.is_some() || spec.fork_from.is_some() {
+                // A recorded prompt otherwise takes precedence over new instructions.
+                args.extend(["--system-prompt-snapshot".into(), "off".into()]);
+            }
+        }
+        // Follow variadic --add-dir with a flag, never a positional argument.
+        for dir in spec.unique_dirs() {
+            args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
+        }
+
         // Pin the new ID before the first turn; Claude's system/init is emitted on a prompt.
         let session_id = if let Some(id) = &spec.resume {
             args.extend(["--resume".to_owned(), id.to_string()]);
@@ -157,6 +169,8 @@ impl HarnessProvider for ClaudeProvider {
             supports_extensions: true,
             supports_mcp: true,
             supports_interactions: true,
+            supports_append_instructions: true,
+            supports_additional_dirs: true,
         }
     }
 
@@ -214,7 +228,9 @@ impl HarnessProvider for ClaudeProvider {
         &self,
         spec: SessionSpec,
     ) -> Result<(Box<dyn HarnessSession>, EventReceiver), HarnessError> {
-        spec.validate_fork_support(&self.capabilities())?;
+        let caps = self.capabilities();
+        spec.validate_context(&caps)?;
+        spec.validate_fork_support(&caps)?;
         let opts = if spec.provider_opts.is_null() {
             ClaudeLaunchOptions::default()
         } else {
@@ -266,6 +282,8 @@ mod tests {
             mcp_servers: Vec::new(),
             provider_opts: serde_json::Value::Null,
             env: Default::default(),
+            append_instructions: None,
+            additional_dirs: Vec::new(),
             env_remove: Vec::new(),
         }
     }
@@ -273,6 +291,29 @@ mod tests {
     fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         let at = args.iter().position(|a| a == flag)?;
         args.get(at + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn claude_context_on_start_resume_and_fork() {
+        for (action, mut spec) in crate::providers::context_specs() {
+            spec.additional_dirs = vec!["/z".into(), "/a".into(), "/z".into()];
+            let build =
+                |s: &SessionSpec| ClaudeProvider::build_command_args(s, &Default::default()).0;
+            let args = build(&spec);
+            assert_eq!(
+                flag_value(&args, "--system-prompt-snapshot"),
+                (action != "start").then_some("off")
+            );
+            assert!(
+                args.windows(2)
+                    .any(|a| a == ["--append-system-prompt", "--extra text"])
+            );
+            assert!(args.windows(5).any(
+                |a| a[..4] == ["--add-dir", "/z", "--add-dir", "/a"] && a[4].starts_with("--")
+            ));
+            spec.append_instructions = Some("  ".into());
+            assert!(!build(&spec).iter().any(|a| a == "--append-system-prompt"));
+        }
     }
 
     #[test]

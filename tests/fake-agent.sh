@@ -22,7 +22,7 @@ case "$1" in
     echo $! > tool.pid ;;
 esac
 
-[ -n "$RECORD_WIRE" ] && printf '%s\n' "$@" > args.txt
+[ -n "$RECORD_WIRE" ] && printf '%s\0' "$@" > args.bin
 forked_id=s-forked
 [ -n "$FORK_REUSES_ID" ] && forked_id=s
 pi_session_id=s

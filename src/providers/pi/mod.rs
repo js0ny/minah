@@ -108,6 +108,9 @@ impl PiProvider {
     ) -> Vec<String> {
         let mut args = vec!["--mode".into(), "rpc".into()];
 
+        if let Some(text) = spec.instructions() {
+            args.extend(["--append-system-prompt".into(), text.to_owned()]);
+        }
         if opts.no_extensions {
             args.push("--no-extensions".into());
         }
@@ -168,6 +171,8 @@ impl HarnessProvider for PiProvider {
             supports_extensions: true,
             supports_mcp: false,
             supports_interactions: true,
+            supports_append_instructions: true,
+            supports_additional_dirs: false,
         }
     }
 
@@ -245,7 +250,9 @@ impl HarnessProvider for PiProvider {
         &self,
         spec: SessionSpec,
     ) -> Result<(Box<dyn HarnessSession>, EventReceiver), HarnessError> {
-        spec.validate_fork_support(&self.capabilities())?;
+        let caps = self.capabilities();
+        spec.validate_context(&caps)?;
+        spec.validate_fork_support(&caps)?;
         let opts = self.parse_launch_options(&spec)?;
         if spec.fork_from.is_some() && opts.no_session {
             return Err(HarnessError::InvalidArgument(
@@ -301,4 +308,27 @@ pub(crate) fn resolve_binary_in_path(binary: &std::path::Path) -> Option<PathBuf
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_context_on_start_resume_and_fork() {
+        let provider = PiProvider::new();
+        let opts = PiLaunchOptions::default();
+        let paths = provider.effective_paths(None);
+        for (_, mut spec) in crate::providers::context_specs() {
+            let build = |s: &SessionSpec| provider.build_command_args(s, &opts, &paths);
+            let args = build(&spec);
+            assert!(
+                args.windows(2)
+                    .any(|a| a == ["--append-system-prompt", "--extra text"])
+            );
+
+            spec.append_instructions = Some("  ".into());
+            assert!(!build(&spec).iter().any(|a| a == "--append-system-prompt"));
+        }
+    }
 }

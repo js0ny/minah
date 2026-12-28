@@ -53,6 +53,8 @@ fn open_with(
             cwd: cwd.to_path_buf(),
             resume,
             fork_from: None,
+            append_instructions: None,
+            additional_dirs: Vec::new(),
             model: None,
             mode: None,
             mcp_servers: mcp_servers.to_vec(),
@@ -229,6 +231,8 @@ fn fork_spec(cwd: &Path, id: SessionId, at_turn_id: Option<TurnId>) -> SessionSp
     SessionSpec {
         cwd: cwd.to_path_buf(),
         resume: None,
+        append_instructions: None,
+        additional_dirs: Vec::new(),
         fork_from: Some(ForkSource {
             session_id: id,
             at_turn_id,
@@ -259,6 +263,97 @@ fn wire_params(cwd: &Path, method: &str) -> Value {
         .find(|frame| frame["method"] == method)
         .unwrap_or_else(|| panic!("no {method} request"))["params"]
         .clone()
+}
+
+fn context_spec(cwd: &Path) -> SessionSpec {
+    serde_json::from_value(json!({"cwd": cwd, "env": {"RECORD_WIRE": "1"}})).unwrap()
+}
+
+#[test]
+fn context_instructions_append() {
+    for provider in providers(Path::new(FAKE_AGENT)) {
+        let who = provider.id().as_str();
+        assert_eq!(
+            provider.capabilities().supports_append_instructions,
+            who != "acp"
+        );
+        for text in ["--keep\n spacing ", " \t "] {
+            let cwd = tempdir().unwrap();
+            let mut spec = context_spec(cwd.path());
+            spec.append_instructions = Some(text.into());
+            let result = provider.open_session(spec);
+            let expected = (!text.trim().is_empty()).then_some(text);
+            if who == "acp" && expected.is_some() {
+                assert!(
+                    matches!(result, Err(HarnessError::Unsupported(id)) if id == "context.instructions.append")
+                );
+                continue;
+            }
+            let (session, events) = result.unwrap();
+            drain_until_idle(who, &events);
+            if who == "codex" {
+                let params = wire_params(cwd.path(), "thread/start");
+                assert_eq!(params["developerInstructions"].as_str(), expected);
+                assert!(params.get("baseInstructions").is_none());
+            } else {
+                let args = fs::read_to_string(cwd.path().join("args.bin")).unwrap();
+                let mut args = args.split_terminator('\0');
+                assert_eq!(
+                    args.find(|a| *a == "--append-system-prompt")
+                        .and_then(|_| args.next()),
+                    expected
+                );
+            }
+            session.close().unwrap();
+        }
+    }
+}
+
+#[test]
+fn sandbox_additional_dirs() {
+    for provider in providers(Path::new(FAKE_AGENT)) {
+        let who = provider.id().as_str();
+        let supported = matches!(who, "claude" | "codex");
+        assert_eq!(provider.capabilities().supports_additional_dirs, supported);
+        let cwd = tempdir().unwrap();
+        for path in ["relative", ""] {
+            let mut spec = context_spec(cwd.path());
+            spec.append_instructions = Some("extra".into());
+            spec.additional_dirs = vec!["/ok".into(), path.into()];
+            assert!(matches!(
+                provider.open_session(spec),
+                Err(HarnessError::InvalidArgument(_))
+            ));
+        }
+        let mut spec = context_spec(cwd.path());
+        spec.additional_dirs = vec!["/z z".into(), "/a".into(), "/z z".into()];
+        let result = provider.open_session(spec);
+        if !supported {
+            assert!(
+                matches!(result, Err(HarnessError::Unsupported(id)) if id == "sandbox.additional_dirs")
+            );
+            continue;
+        }
+        let (session, events) = result.unwrap();
+        drain_until_idle(who, &events);
+        if who == "codex" {
+            let params = wire_params(cwd.path(), "thread/start");
+            assert_eq!(
+                params["runtimeWorkspaceRoots"],
+                json!([cwd.path(), "/z z", "/a"])
+            );
+        } else {
+            let args = fs::read_to_string(cwd.path().join("args.bin")).unwrap();
+            let args: Vec<_> = args.split_terminator('\0').collect();
+            let dirs: Vec<_> = args
+                .windows(2)
+                .filter(|a| a[0] == "--add-dir")
+                .map(|a| a[1])
+                .collect();
+            assert_eq!(dirs, ["/z z", "/a"]);
+        }
+        session.close().unwrap();
+    }
 }
 
 #[test]
@@ -305,8 +400,8 @@ fn session_fork_distinct_id() {
         };
         assert_ne!(session_id, &source_id, "{who}");
         assert_eq!(forked.session_id(), session_id, "{who}");
-        let args = fs::read_to_string(cwd.path().join("args.txt")).unwrap();
-        let args: Vec<_> = args.lines().collect();
+        let args = fs::read_to_string(cwd.path().join("args.bin")).unwrap();
+        let args: Vec<_> = args.split_terminator('\0').collect();
         match who {
             "pi" => {
                 assert!(args.windows(2).any(|a| a == ["--fork", source_id.as_str()]));
@@ -476,7 +571,18 @@ fn session_fork_stdio_flags() {
         .env("PATH", path)
         .env("RECORD_WIRE", "1");
     let output = cli
-        .args(["--fork-from", "s", "--fork-at-turn", "t"])
+        .args([
+            "--fork-from",
+            "s",
+            "--fork-at-turn",
+            "t",
+            "--append-instructions",
+            "--test",
+            "--add-dir",
+            "/z",
+            "--add-dir",
+            "/a",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -493,7 +599,13 @@ fn session_fork_stdio_flags() {
         )),
         "{stdout}"
     );
-    assert_eq!(wire_params(cwd.path(), "thread/fork")["lastTurnId"], "t");
+    let params = wire_params(cwd.path(), "thread/fork");
+    assert_eq!(params["lastTurnId"], "t");
+    assert_eq!(params["developerInstructions"], "--test");
+    assert_eq!(
+        params["runtimeWorkspaceRoots"],
+        json!([cwd.path(), "/z", "/a"])
+    );
 
     let output = cli.args(["--resume", "s"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));

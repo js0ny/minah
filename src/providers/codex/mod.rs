@@ -111,6 +111,17 @@ impl CodexProvider {
     /// `thread/start`, `thread/resume` or `thread/fork` parameters for a session spec.
     pub fn thread_params(spec: &SessionSpec, opts: &CodexLaunchOptions) -> (&'static str, Value) {
         let mut params = json!({ "cwd": spec.cwd });
+        if let Some(text) = spec.instructions() {
+            params["developerInstructions"] = json!(text);
+        }
+        if !spec.additional_dirs.is_empty() {
+            // Named permission profiles ignore sandbox_workspace_write.writable_roots.
+            // Runtime roots replace the workspace, so retain cwd explicitly.
+            let roots = std::iter::once(&spec.cwd)
+                .chain(spec.unique_dirs().filter(|dir| *dir != &spec.cwd))
+                .collect::<Vec<_>>();
+            params["runtimeWorkspaceRoots"] = json!(roots);
+        }
         if let Some(model) = &spec.model {
             params["model"] = json!(model);
         }
@@ -176,6 +187,8 @@ impl HarnessProvider for CodexProvider {
             supports_extensions: true,
             supports_mcp: true,
             supports_interactions: true,
+            supports_append_instructions: true,
+            supports_additional_dirs: true,
         }
     }
 
@@ -292,9 +305,14 @@ impl HarnessProvider for CodexProvider {
 
     fn open_session(
         &self,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
     ) -> Result<(Box<dyn HarnessSession>, EventReceiver), HarnessError> {
-        spec.validate_fork_support(&self.capabilities())?;
+        let caps = self.capabilities();
+        spec.validate_context(&caps)?;
+        spec.validate_fork_support(&caps)?;
+        if !spec.additional_dirs.is_empty() {
+            spec.cwd = std::path::absolute(&spec.cwd)?;
+        }
         let opts = if spec.provider_opts.is_null() {
             CodexLaunchOptions::default()
         } else {
@@ -369,7 +387,42 @@ mod tests {
             mcp_servers: Vec::new(),
             provider_opts: Value::Null,
             env: Default::default(),
+            append_instructions: None,
+            additional_dirs: Vec::new(),
             env_remove: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn codex_context_on_start_resume_and_fork() {
+        let config = json!({
+            "approval_policy": "never",
+            "sandbox_workspace_write": {"writable_roots": ["/existing"], "network_access": false}
+        });
+        let opts = CodexLaunchOptions {
+            config: Some(config.clone()),
+            ..Default::default()
+        };
+        for (action, mut spec) in crate::providers::context_specs() {
+            spec.additional_dirs = vec!["/z".into(), "/a".into(), "/z".into()];
+            spec.mode = Some(":read-only".into());
+            let (method, params) = CodexProvider::thread_params(&spec, &opts);
+            assert_eq!(method, format!("thread/{action}"));
+            assert_eq!(params["developerInstructions"], "--extra text");
+            assert_eq!(
+                params["runtimeWorkspaceRoots"],
+                json!(["/work", "/z", "/a"])
+            );
+            assert_eq!(params["config"], config);
+            assert_eq!(params["permissions"], ":read-only");
+            assert!(params.get("sandbox").is_none());
+            spec.append_instructions = Some("  ".into());
+            assert!(
+                CodexProvider::thread_params(&spec, &opts)
+                    .1
+                    .get("developerInstructions")
+                    .is_none()
+            );
         }
     }
 

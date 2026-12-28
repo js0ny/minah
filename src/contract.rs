@@ -72,6 +72,10 @@ pub struct Capabilities {
     pub supports_extensions: bool,
     pub supports_mcp: bool,
     pub supports_interactions: bool,
+    #[serde(default)]
+    pub supports_append_instructions: bool,
+    #[serde(default)]
+    pub supports_additional_dirs: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +197,12 @@ impl ForkSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSpec {
     pub cwd: PathBuf,
+    /// Extra instructions appended to the harness's default system/developer prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_instructions: Option<String>,
+    /// Additional absolute directories the session may access alongside `cwd`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_dirs: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,6 +224,37 @@ pub struct SessionSpec {
 }
 
 impl SessionSpec {
+    pub(crate) fn instructions(&self) -> Option<&str> {
+        self.append_instructions
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn unique_dirs(&self) -> impl Iterator<Item = &PathBuf> {
+        let mut seen = std::collections::HashSet::new();
+        self.additional_dirs
+            .iter()
+            .filter(move |dir| seen.insert(*dir))
+    }
+
+    pub(crate) fn validate_context(&self, caps: &Capabilities) -> Result<(), HarnessError> {
+        if let Some(dir) = self.additional_dirs.iter().find(|dir| !dir.is_absolute()) {
+            return Err(HarnessError::InvalidArgument(format!(
+                "additional_dirs requires absolute paths: {}",
+                dir.display()
+            )));
+        }
+        if self.instructions().is_some() && !caps.supports_append_instructions {
+            return Err(HarnessError::Unsupported(
+                "context.instructions.append".into(),
+            ));
+        }
+        if !self.additional_dirs.is_empty() && !caps.supports_additional_dirs {
+            return Err(HarnessError::Unsupported("sandbox.additional_dirs".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_fork_options(&self, supports_at_turn: bool) -> Result<(), HarnessError> {
         if let Some(fork) = &self.fork_from {
             if self.resume.is_some() {

@@ -35,6 +35,10 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The CLI is parsed once per process"
+)]
 enum Commands {
     /// Check provider availability and capabilities
     Probe {
@@ -52,6 +56,7 @@ enum Commands {
     },
 
     /// Run a JSONL stdio bridge for a live provider session
+    #[command(visible_alias = "open")]
     Stdio {
         #[arg(
             long = "provider",
@@ -74,6 +79,14 @@ enum Commands {
             help = "Last turn id to include in the fork"
         )]
         fork_at_turn: Option<String>,
+
+        /// Append instructions to the default prompt
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        append_instructions: Option<String>,
+
+        /// Include an additional absolute directory (repeatable)
+        #[arg(long = "add-dir", value_name = "PATH")]
+        additional_dirs: Vec<PathBuf>,
 
         #[arg(long = "model", help = "Model identifier")]
         model: Option<String>,
@@ -363,6 +376,8 @@ fn run(cli: Cli, suppress_all: bool) -> Result<(), HarnessError> {
             resume,
             fork_from,
             fork_at_turn,
+            append_instructions,
+            additional_dirs,
             model,
             mode,
             provider_opts,
@@ -413,6 +428,8 @@ fn run(cli: Cli, suppress_all: bool) -> Result<(), HarnessError> {
 
             let spec = SessionSpec {
                 cwd,
+                append_instructions,
+                additional_dirs,
                 resume: resume.map(SessionId::new),
                 fork_from: fork_from.map(|id| ForkSource {
                     session_id: SessionId::new(id),

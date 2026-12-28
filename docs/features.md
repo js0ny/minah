@@ -95,6 +95,8 @@ This document defines the cross-harness behavioural contract that consumers of `
 | `input.audio` | Optional | `turn.submit` | `supports_audio` | N | N | N | D | Pi rejects non-image blobs; Claude/Codex degrade to text notes |
 | `input.resource.inline` | Optional | `turn.submit` | `supports_resources` | E | E | E | Y | Inline content resources: ACP sends native `resource` blocks; others flatten into prompt text (semantically equivalent) |
 | `input.resource.link` | Optional | `turn.submit` | `supports_resources` | N | N | N | Y | Reference-only resources: ACP sends native `resource_link`; other providers only emit a text placeholder (not equivalent) |
+| `context.instructions.append` | Optional | `session.open` | `supports_append_instructions` | Y | Y | Y | N | Append to the default prompt |
+| `sandbox.additional_dirs` | Optional | `session.open` | `supports_additional_dirs` | N | Y | Y | N | Extra workspace directories under the active policy |
 | `config.model` | Optional | `session.open` | *(deferred)* | Y | P | Y | Y | Codex applies patches on the next `turn/start` |
 | `config.mode` | Optional | `session.open` | *(deferred)* | N | P | Y | D | Pi has no mode concept; Codex applies on the next `turn/start` |
 | `config.thinking_level` | Optional | `session.open` | *(deferred)* | Y | P | Y | N | Matches `SessionConfigPatch.thinking_level`; Codex defers to next `turn/start`; ACP has no generic tier |
@@ -148,6 +150,18 @@ All rows in this section are **`Core`**.
 ## 4. Conformance Specifications & Test Mapping
 
 Offline conformance tests live in `tests/conformance.rs` and exercise all four providers against the checked-in protocol fixture `tests/fake-agent.sh` without network or model dependencies. Test function names map directly to semantic Feature IDs.
+
+### `context.instructions.append` *(Optional; requires `session.open`)*
+
+- **Contract**: On start, resume and fork, append `SessionSpec.append_instructions` (`open --append-instructions TEXT`) without replacing the default prompt. Missing or whitespace-only text is a no-op. Otherwise preserve whitespace and return `Unsupported("context.instructions.append")` if unavailable.
+- **Native mapping**: Claude and Pi use a separate `--append-system-prompt` argument; Codex uses `developerInstructions`. On resume and fork with explicit instructions, Claude needs `--system-prompt-snapshot off` to avoid reusing a recorded prompt. Pi 1.11 treats a value matching an existing readable path (relative to the session cwd or absolute) as a file and uses its contents. There is no literal-only switch. Explicit append arguments also supersede Pi's automatic append-file discovery.
+- **Tests**: `context_instructions_append`
+
+### `sandbox.additional_dirs` *(Optional; requires `session.open`)*
+
+- **Contract**: On start, resume and fork, `SessionSpec.additional_dirs` (repeatable `open --add-dir PATH`) adds directories alongside cwd. Reject empty or relative paths with `InvalidArgument` before checking capabilities. An empty list is a no-op; otherwise return `Unsupported("sandbox.additional_dirs")` if unavailable. Forward each path once in first-seen order.
+- **Native mapping**: Claude uses repeated `--add-dir`; Codex uses `runtimeWorkspaceRoots` including cwd, leaving the active permissions and config intact. Read-only stays read-only. Never emulate access with prompt text. Access does not imply instruction-file discovery.
+- **Tests**: `sandbox_additional_dirs`
 
 ### `config.env`
 - **MUST** remove inherited variables listed in `SessionSpec.env_remove` before applying `SessionSpec.env`.
