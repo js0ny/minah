@@ -114,16 +114,33 @@ pub fn parse_initialize(
     (config, commands)
 }
 
-/// `description` reads "Opus 5.5 · For complex work…"; its first part names the model itself,
-/// where `displayName` may only say "Default (recommended)".
+/// Concrete entries carry the real name in `displayName`, while `description` may open with a
+/// notice ("Newer version available · …"). The `default` alias only says "Default (recommended)"
+/// in `displayName`, so its `description` ("Opus 5.5 · For complex work") names the model instead.
 fn model_display_name(model: &Value) -> Option<String> {
+    let display = model
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_alias = model.get("value").and_then(Value::as_str) == Some("default");
+    let generic_display = display.is_some_and(|d| d.to_ascii_lowercase().starts_with("default"));
+    if !is_alias && !generic_display && display.is_some() {
+        return display.map(ToOwned::to_owned);
+    }
+
     model
         .get("description")
         .and_then(Value::as_str)
         .and_then(|d| d.split(" · ").next())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| model.get("displayName").and_then(Value::as_str))
+        .filter(|s| {
+            !s.is_empty()
+                && !s
+                    .to_ascii_lowercase()
+                    .starts_with("newer version available")
+        })
+        .or(display)
         .map(ToOwned::to_owned)
 }
 
@@ -1252,6 +1269,31 @@ mod tests {
 
     fn stream(event: Value) -> Value {
         json!({ "type": "stream_event", "event": event, "parent_tool_use_id": null })
+    }
+
+    #[test]
+    fn model_display_name_prefers_display_name_over_notice_description() {
+        let name = |m: Value| model_display_name(&m);
+        assert_eq!(
+            name(json!({ "value": "sonnet", "displayName": "Sonnet 5.5",
+                "description": "Newer version available · Consider upgrading" }))
+            .as_deref(),
+            Some("Sonnet 5.5")
+        );
+        assert_eq!(
+            name(json!({ "value": "opus", "displayName": "Opus 5.5",
+                "description": "Newer version available" }))
+            .as_deref(),
+            Some("Opus 5.5")
+        );
+        assert_eq!(
+            name(
+                json!({ "value": "default", "displayName": "Default (recommended)",
+                "description": "Opus 5.6 · Most capable for complex work" })
+            )
+            .as_deref(),
+            Some("Opus 5.6")
+        );
     }
 
     #[test]
