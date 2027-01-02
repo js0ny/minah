@@ -270,6 +270,13 @@ pub fn parse_antigravity_transcript_jsonl(
                     });
                 }
             }
+            "CHECKPOINT" => {
+                events.push(compaction_event(entry));
+                // Occupancy measured before the checkpoint no longer describes the session.
+                if let Some(usage) = turn_usage.as_mut() {
+                    usage.context_tokens = None;
+                }
+            }
             _ => {}
         }
     }
@@ -284,6 +291,30 @@ pub fn parse_antigravity_transcript_jsonl(
     }
 
     Ok(events)
+}
+
+fn compaction_event(entry: &Value) -> HarnessEvent {
+    let mut payload = serde_json::Map::new();
+    // The output tokens are the summary itself, so only the prompt side counts as "before".
+    let tokens_before: u64 = ["input_tokens", "cache_read_tokens"]
+        .iter()
+        .filter_map(|key| entry.get(*key).and_then(Value::as_u64))
+        .sum();
+    if tokens_before > 0 {
+        payload.insert("tokensBefore".into(), tokens_before.into());
+    }
+    if let Some(summary) = entry
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload.insert("summary".into(), summary.into());
+    }
+    HarnessEvent::Extension {
+        namespace: "antigravity.compaction".into(),
+        payload: Value::Object(payload),
+    }
 }
 
 fn finish_pending_tools(
@@ -379,5 +410,64 @@ mod tests {
         assert_eq!(usage.total_tokens, Some(2045));
         assert_eq!(usage.context_tokens, Some(1035));
         assert_eq!(usage.context_window, None);
+    }
+
+    #[test]
+    fn checkpoints_become_compaction_events_inside_their_turn() {
+        let jsonl = r##"
+{"type":"USER_INPUT","content":"<USER_REQUEST>long task</USER_REQUEST>"}
+{"type":"PLANNER_RESPONSE","input_tokens":2000,"cache_read_tokens":508000,"output_tokens":100,"content":"working"}
+{"type":"CHECKPOINT","source":"SYSTEM","input_tokens":4000,"cache_read_tokens":510000,"output_tokens":6000,"content":"# Resuming from a compaction\n\nProgress."}
+{"type":"PLANNER_RESPONSE","input_tokens":36000,"cache_read_tokens":0,"output_tokens":200,"content":"done"}
+{"type":"USER_INPUT","content":"<USER_REQUEST>/compact</USER_REQUEST>"}
+{"type":"CHECKPOINT","source":"SYSTEM"}
+"##;
+        let events = parse_antigravity_transcript_jsonl(&SessionId::new("s"), jsonl).unwrap();
+        let outline: Vec<Value> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::TurnStarted { .. } => Some("start".into()),
+                HarnessEvent::TurnFinished { usage, .. } => Some(serde_json::json!({
+                    "finish": usage.as_ref().and_then(|u| u.context_tokens)
+                })),
+                HarnessEvent::Extension { namespace, payload } => {
+                    assert_eq!(namespace, "antigravity.compaction");
+                    Some(payload.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outline,
+            [
+                "start".into(),
+                serde_json::json!({
+                    "tokensBefore": 514_000,
+                    "summary": "# Resuming from a compaction\n\nProgress.",
+                }),
+                serde_json::json!({ "finish": 36_200 }),
+                "start".into(),
+                serde_json::json!({}),
+                serde_json::json!({ "finish": null }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turn_ending_at_a_checkpoint_reports_no_stale_occupancy() {
+        let jsonl = r#"
+{"type":"USER_INPUT","content":"hi"}
+{"type":"PLANNER_RESPONSE","input_tokens":10,"output_tokens":5,"content":"x"}
+{"type":"CHECKPOINT","input_tokens":20}
+"#;
+        let events = parse_antigravity_transcript_jsonl(&SessionId::new("s"), jsonl).unwrap();
+        let Some(HarnessEvent::TurnFinished {
+            usage: Some(usage), ..
+        }) = events.last()
+        else {
+            panic!("expected a finished turn with usage");
+        };
+        assert_eq!(usage.total_tokens, Some(15));
+        assert_eq!(usage.context_tokens, None);
     }
 }
